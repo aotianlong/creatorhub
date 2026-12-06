@@ -20,7 +20,7 @@ module.exports = {
       name: 'creatorhub',
       script: path.join(ROOT, 'start.sh'),
       // PM2 托管下不自动弹浏览器，避免每次重启都抢焦点
-      args: '--no-open',
+      args: '--no-open --skip-install',
       cwd: ROOT,
       // start.sh 自带 shebang 且可执行，直接运行，避免 PM2 用 node 去解释
       interpreter: 'none',
