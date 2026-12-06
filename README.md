@@ -69,6 +69,21 @@ chmod +x start.sh
 
 首次运行自动准备虚拟环境、Python 依赖、浏览器组件和 `config.yaml`，随后打开 `http://127.0.0.1:8000`。
 
+### PM2 托管（常驻 / 开机自启）
+
+需要崩溃自动拉起或开机自启时，可把 `start.sh` 交给 PM2：
+
+```bash
+npm install -g pm2
+./pm2.sh start     # 启动并托管 start.sh
+./pm2.sh status    # 查看状态与健康检查
+./pm2.sh logs      # 跟踪日志
+./pm2.sh restart   # 重启
+./pm2.sh stop      # 停止
+```
+
+PM2 托管下不会自动打开浏览器，访问 `http://127.0.0.1:8000` 即可。PM2 自身日志写入 `logs/pm2-out.log` 与 `logs/pm2-error.log`，应用日志仍在 `logs/app.log` 与 `logs/error.log`。开机自启先执行 `./pm2.sh startup`（按提示完成授权），再执行 `./pm2.sh save` 固化进程列表。
+
 ## 使用文档
 
 详细功能、平台差异、操作步骤和配置统一维护在 **[使用指南](https://3441293738.github.io/creatorhub/guide/)**：
