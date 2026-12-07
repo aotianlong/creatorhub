@@ -12,6 +12,11 @@ from .browser_automation import (
     generate_grok_video,
     open_grok_login_window,
 )
+from .gemini_automation import (
+    check_gemini_login_status,
+    generate_gemini_media,
+    open_gemini_login_window,
+)
 from .muse_automation import (
     check_muse_login_status,
     generate_muse_video,
@@ -75,7 +80,10 @@ class GrokQueueWorker:
             raise RuntimeError("该账号当前有视频生成任务正在运行，请等待任务完成或取消后再打开登录窗口")
         mgr = self._require_browser()
         provider = str(acc.get("provider") or "grok").lower()
-        if provider == "muse":
+        if provider == "gemini":
+            ctx, _page = await open_gemini_login_window(mgr, acc)
+            site_label = acc.get("effective_entry_url") or "gemini.google.com"
+        elif provider == "muse":
             ctx, _page = await open_muse_login_window(mgr, acc)
             site_label = acc.get("effective_entry_url") or "muse.ai"
         else:
@@ -96,7 +104,9 @@ class GrokQueueWorker:
         mgr = self._require_browser()
         existing_ctx = self._login_contexts.get(account_id)
         provider = str(acc.get("provider") or "grok").lower()
-        check_fn = check_muse_login_status if provider == "muse" else check_grok_login_status
+        check_fn = {"muse": check_muse_login_status, "gemini": check_gemini_login_status}.get(
+            provider, check_grok_login_status
+        )
         logged_in, status, detail = await check_fn(
             mgr,
             acc,
@@ -324,7 +334,7 @@ class GrokQueueWorker:
                     update_job(job_id, stage=str(msg or "")[:240])
 
             provider = str(job.get("provider") or acc.get("provider") or "grok").lower()
-            gen_fn = generate_muse_video if provider == "muse" else generate_grok_video
+            gen_fn = {"muse": generate_muse_video, "gemini": generate_gemini_media}.get(provider, generate_grok_video)
             result = await gen_fn(
                 mgr,
                 acc,

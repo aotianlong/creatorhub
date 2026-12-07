@@ -96,15 +96,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     st_p = sub.add_parser("status", help="查看 AI 视频队列与账号状态")
-    st_p.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    st_p.add_argument("--provider", default="", choices=["", "grok", "muse", "gemini"])
 
     # accounts
     acc = sub.add_parser("accounts", help="管理 Grok / Muse 账号与浏览器登录")
     acc_sub = acc.add_subparsers(dest="acc_cmd", required=True)
     acc_list = acc_sub.add_parser("list", help="列出账号")
-    acc_list.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    acc_list.add_argument("--provider", default="", choices=["", "grok", "muse", "gemini"])
     acc_add = acc_sub.add_parser("add", help="创建账号")
-    acc_add.add_argument("--provider", default="grok", choices=["grok", "muse"], help="生成引擎：grok 或 muse")
+    acc_add.add_argument("--provider", default="grok", choices=["grok", "muse", "gemini"], help="生成引擎：grok / muse / gemini（gemini 支持图片与视频）")
     acc_add.add_argument("--name", required=True)
     acc_add.add_argument("--proxy", default="")
     acc_add.add_argument("--entry-url", default="", help="可选自定义网页入口地址")
@@ -122,10 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
     # generate
     gen = sub.add_parser("generate", help="创建单条视频生成任务（支持 Grok / Muse 文生视频与图生视频）")
     gen.add_argument("--account-id", type=int, required=True)
-    gen.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    gen.add_argument("--provider", default="", choices=["", "grok", "muse", "gemini"])
     gen.add_argument("--prompt", default="")
     gen.add_argument("--image", default="", help="本地参考图路径（传入后自动切为 image_to_video）")
-    gen.add_argument("--mode", default="", choices=["", "text_to_video", "image_to_video"])
+    gen.add_argument("--mode", default="", choices=["", "text_to_video", "image_to_video", "text_to_image", "image_to_image"])
     gen.add_argument("--ratio", default="", help="画幅比例：16:9 / 9:16 / 1:1 / 2:3 / 3:2")
     gen.add_argument("--duration", type=int, default=0, help="时长秒数（0 表示默认）")
     gen.add_argument("--resolution", default="", choices=["", "480p", "720p", "1080p"])
@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     # batch
     bat = sub.add_parser("batch", help="批量提交多条视频生成任务")
     bat.add_argument("--account-id", type=int, required=True)
-    bat.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    bat.add_argument("--provider", default="", choices=["", "grok", "muse", "gemini"])
     bat.add_argument("--prompts-file", default="", help="每行一条提示词的文本文件")
     bat.add_argument("--prompt", default="", help="图生视频统一提示词")
     bat.add_argument("--images", nargs="*", default=[], help="多张参考图路径（每张图生成一条任务）")
@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     jobs = sub.add_parser("jobs", help="查询/控制视频生成任务")
     jobs_sub = jobs.add_subparsers(dest="job_cmd", required=True)
     jl = jobs_sub.add_parser("list")
-    jl.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    jl.add_argument("--provider", default="", choices=["", "grok", "muse", "gemini"])
     jl.add_argument("--status", default="")
     jl.add_argument("--limit", type=int, default=50)
     for action in ("get", "cancel", "retry"):

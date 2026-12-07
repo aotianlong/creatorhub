@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI 视频生成工作台（Grok / Muse） · CreatorHub</title>
+  <title>AI 视频/图片生成工作台（Grok / Muse / Gemini） · CreatorHub</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -296,6 +296,7 @@
         <button class="tab-btn active" type="button" data-provider="">全部引擎</button>
         <button class="tab-btn" type="button" data-provider="grok">Grok (grok.com)</button>
         <button class="tab-btn" type="button" data-provider="muse">Muse (muse.ai)</button>
+        <button class="tab-btn" type="button" data-provider="gemini">Gemini (图片/视频)</button>
       </div>
     </div>
     <div class="header-actions">
@@ -326,6 +327,7 @@
                 <select id="acc-provider">
                   <option value="grok">Grok (grok.com)</option>
                   <option value="muse">Muse (muse.ai)</option>
+                <option value="gemini">Gemini (gemini.google.com · 图片/视频)</option>
                 </select>
               </div>
               <div class="field">
@@ -370,7 +372,7 @@
           <p style="margin:10px 0 6px">MCP Server（stdio）：</p>
           <code class="mono">.venv/bin/python -m app.grok.mcp_server</code>
           <p style="margin:10px 0 0">
-            选择器热覆写：<code class="mono">data/grok/selectors.json</code>（Grok）、<code class="mono">data/grok/muse_selectors.json</code>（Muse）。
+            选择器热覆写：<code class="mono">data/grok/selectors.json</code>（Grok）、<code class="mono">data/grok/muse_selectors.json</code>（Muse）、<code class="mono">data/grok/gemini_selectors.json</code>（Gemini）。
           </p>
         </div>
       </section>
@@ -395,6 +397,7 @@
               <select id="s-provider">
                 <option value="grok">Grok (grok.com)</option>
                 <option value="muse">Muse (muse.ai)</option>
+                <option value="gemini">Gemini (gemini.google.com · 图片/视频)</option>
               </select>
             </div>
             <div class="field">
@@ -406,6 +409,8 @@
               <select id="s-mode">
                 <option value="text_to_video">文生视频（Text-to-Video）</option>
                 <option value="image_to_video">图生视频（Image-to-Video）</option>
+                <option value="text_to_image">文生图片（Gemini）</option>
+                <option value="image_to_image">图生图片 / 图片编辑（Gemini）</option>
               </select>
             </div>
           </div>
@@ -487,6 +492,7 @@
               <select id="b-provider">
                 <option value="grok">Grok (grok.com)</option>
                 <option value="muse">Muse (muse.ai)</option>
+                <option value="gemini">Gemini (gemini.google.com · 图片/视频)</option>
               </select>
             </div>
             <div class="field">
@@ -498,6 +504,8 @@
               <select id="b-mode">
                 <option value="text_to_video">批量文生视频（每行 1 条提示词）</option>
                 <option value="image_to_video">批量图生视频（多选图片 + 逐行/统一提示词）</option>
+                <option value="text_to_image">批量文生图片（Gemini，每行 1 条提示词）</option>
+                <option value="image_to_image">批量图生图片（Gemini，多选图片 + 提示词）</option>
               </select>
             </div>
           </div>
@@ -659,6 +667,7 @@
     }
 
     function providerBadge(prov) {
+      if (prov === "gemini") return `<span class="pill ok">Gemini</span>`;
       return prov === "muse"
         ? `<span class="pill muse">Muse</span>`
         : `<span class="pill brand">Grok</span>`;
@@ -755,7 +764,8 @@
       }
       box.innerHTML = rows.map((j) => {
         const [stLabel, stCls] = statusMeta(j.status);
-        const modeLabel = j.mode === "image_to_video" ? "图生视频" : "文生视频";
+        const isImg = j.media_type === "image";
+        const modeLabel = { image_to_video: "图生视频", text_to_image: "文生图片", image_to_image: "图生图片" }[j.mode] || "文生视频";
         const metaParts = [
           j.aspect_ratio,
           j.duration_seconds ? `${j.duration_seconds}s` : "",
@@ -765,7 +775,9 @@
           j.video_width && j.video_height ? `${j.video_width}×${j.video_height} (${j.video_width > j.video_height ? "横屏" : j.video_height > j.video_width ? "竖屏" : "方形"})` : "",
           fmtSize(j.file_size),
         ].filter(Boolean);
-        const mediaHtml = j.output_exists
+        const mediaHtml = j.output_exists && isImg
+          ? `<a href="${j.media_url}" target="_blank" rel="noopener"><img src="${j.media_url}" alt="生成图片" style="width:100%;display:block;object-fit:contain;max-height:360px" /></a>`
+          : j.output_exists
           ? `<video controls playsinline preload="metadata" ${j.thumb_exists ? `poster="${j.thumb_url}"` : ""} src="${j.video_url}"></video>`
           : `<div class="job-placeholder">${esc(j.stage || stLabel)}${j.status === "running" ? "<br><span style='opacity:.7'>正在操作有头浏览器窗口…</span>" : ""}</div>`;
         const refHtml = j.image_exists
@@ -795,9 +807,9 @@
               <div class="sub">${esc(j.stage || "")}${metaParts.length ? " · " + esc(metaParts.join(" · ")) : ""}</div>
               ${errHtml}
               <div class="btn-row" style="margin-top:auto;padding-top:4px">
-                ${j.output_exists ? `<a class="btn sm" href="${j.video_url}?download=1">下载 MP4</a>` : ""}
+                ${j.output_exists ? `<a class="btn sm" href="${j.media_url}?download=1">${isImg ? "下载图片" : "下载 MP4"}</a>` : ""}
                 ${j.output_exists ? `<button class="btn sm brand" type="button" onclick="openPublishModal(${j.id})">发送到发布</button>` : ""}
-                ${j.output_exists ? `<button class="btn sm" type="button" onclick="sendToRemix(${j.id})">导入二创</button>` : ""}
+                ${j.output_exists && !isImg ? `<button class="btn sm" type="button" onclick="sendToRemix(${j.id})">导入二创</button>` : ""}
                 ${(j.status === "queued" || j.status === "running") ? `<button class="btn sm danger" type="button" onclick="cancelJob(${j.id})">取消</button>` : ""}
                 ${(j.status === "failed" || j.status === "canceled") ? `<button class="btn sm" type="button" onclick="retryJob(${j.id})">重试</button>` : ""}
                 ${j.status !== "running" ? `<button class="btn sm danger" type="button" onclick="deleteJob(${j.id})">删除</button>` : ""}
@@ -828,7 +840,7 @@
         }
         const c = stData.job_counts || {};
         const pc = stData.provider_job_counts || {};
-        $("stat-summary").textContent = `运行 ${c.running || 0} · 排队 ${c.queued || 0} · 完成 ${c.done || 0} (Grok ${pc.grok || 0} / Muse ${pc.muse || 0})`;
+        $("stat-summary").textContent = `运行 ${c.running || 0} · 排队 ${c.queued || 0} · 完成 ${c.done || 0} (Grok ${pc.grok || 0} / Muse ${pc.muse || 0} / Gemini ${pc.gemini || 0})`;
         renderAccounts();
         renderJobs();
       } catch (err) {
@@ -1001,7 +1013,7 @@
     $("s-provider").addEventListener("change", () => syncAccountSelect("s-provider", "s-account"));
     $("b-provider").addEventListener("change", () => syncAccountSelect("b-provider", "b-account"));
     $("b-mode").addEventListener("change", () => {
-      $("b-images-wrap").classList.toggle("hidden", $("b-mode").value !== "image_to_video");
+      $("b-images-wrap").classList.toggle("hidden", !["image_to_video", "image_to_image"].includes($("b-mode").value));
     });
 
     $("s-image-file").addEventListener("change", async (e) => {
@@ -1015,7 +1027,8 @@
         $("s-image-preview").src = URL.createObjectURL(file);
         $("s-image-preview").style.display = "block";
         $("s-image-clear").classList.remove("hidden");
-        $("s-mode").value = "image_to_video";
+        if ($("s-mode").value === "text_to_image") $("s-mode").value = "image_to_image";
+        else if ($("s-mode").value !== "image_to_image") $("s-mode").value = "image_to_video";
       } catch (err) {
         $("s-image-status").textContent = "上传失败: " + err.message;
         toast(err.message);
@@ -1106,7 +1119,7 @@
       const mode = $("b-mode").value;
       const lines = $("b-prompts").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       let items = [];
-      if (mode === "image_to_video") {
+      if (mode === "image_to_video" || mode === "image_to_image") {
         if (!state.batchImages.length) { toast("请先上传至少 1 张参考图"); return; }
         items = state.batchImages.map((img, idx) => ({
           mode,

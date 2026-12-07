@@ -21,7 +21,7 @@ from app.browser.identity import UA_POOL, VIEWPORTS, Identity
 _STORE_LOCK = threading.RLock()
 _INITIALIZED_PATHS: set[str] = set()
 
-VALID_PROVIDERS = frozenset({"grok", "muse"})
+VALID_PROVIDERS = frozenset({"grok", "muse", "gemini"})
 VALID_MODES = frozenset({"text_to_video", "image_to_video", "text_to_image", "image_to_image"})
 IMAGE_MODES = frozenset({"text_to_image", "image_to_image"})
 VALID_ASPECT_RATIOS = frozenset({"", "16:9", "9:16", "1:1", "3:2", "2:3"})
@@ -43,6 +43,11 @@ PROVIDER_META: dict[str, dict[str, str]] = {
         "label": "Muse (muse.ai)",
         "site": "muse.ai",
         "default_url": "https://muse.ai/",
+    },
+    "gemini": {
+        "label": "Gemini (gemini.google.com)",
+        "site": "gemini.google.com",
+        "default_url": "https://gemini.google.com/app",
     },
 }
 
@@ -364,7 +369,7 @@ def create_account(
     note: str = "",
 ) -> dict[str, Any]:
     prov = normalize_provider(provider)
-    prefix = "Muse" if prov == "muse" else "Grok"
+    prefix = {"muse": "Muse", "gemini": "Gemini"}.get(prov, "Grok")
     clean_name = str(name or "").strip() or f"{prefix}-{uuid.uuid4().hex[:6]}"
     linked_id = max(0, int(linked_account_id or 0))
     linked_info = _lookup_linked_creatorhub_account(linked_id) if linked_id > 0 else None
@@ -591,6 +596,8 @@ def create_job(
         req_provider = normalize_provider(provider)
         if req_provider != acc_provider:
             raise ValueError(f"账号 #{account_id} 属于 {acc_provider}，不能提交 {req_provider} 任务")
+    if norm_mode in IMAGE_MODES and acc_provider != "gemini":
+        raise ValueError("图片生成（文生图/图生图）目前仅支持 Gemini 账号")
 
     now = utc_now_iso()
     with _connect() as conn:

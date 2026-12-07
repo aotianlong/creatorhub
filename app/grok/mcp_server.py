@@ -23,7 +23,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "获取 AI 视频生成队列状态（支持按 provider=grok|muse 筛选）、账号数量与任务统计",
         "inputSchema": {
             "type": "object",
-            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""}},
+            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse", "gemini"], "default": ""}},
             "additionalProperties": False,
         },
     },
@@ -32,7 +32,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "列出所有独立 AI 视频账号（Grok / Meta Muse）及其登录状态、代理和独立浏览器 Profile 信息",
         "inputSchema": {
             "type": "object",
-            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""}},
+            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse", "gemini"], "default": ""}},
             "additionalProperties": False,
         },
     },
@@ -42,7 +42,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "provider": {"type": "string", "enum": ["grok", "muse"], "default": "grok"},
+                "provider": {"type": "string", "enum": ["grok", "muse", "gemini"], "default": "grok"},
                 "name": {"type": "string"},
                 "proxy": {"type": "string", "default": ""},
                 "entry_url": {"type": "string", "default": ""},
@@ -81,8 +81,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "account_id": {"type": "integer", "minimum": 1},
-                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
-                "mode": {"type": "string", "enum": ["text_to_video", "image_to_video"], "default": "text_to_video"},
+                "provider": {"type": "string", "enum": ["", "grok", "muse", "gemini"], "default": ""},
+                "mode": {"type": "string", "enum": ["text_to_video", "image_to_video", "text_to_image", "image_to_image"], "default": "text_to_video"},
                 "prompt": {"type": "string", "default": ""},
                 "image_path": {"type": "string", "default": "", "description": "本地参考图绝对路径（图生视频必填）"},
                 "aspect_ratio": {"type": "string", "enum": ["", "16:9", "9:16", "1:1", "3:2", "2:3"], "default": ""},
@@ -102,8 +102,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "account_id": {"type": "integer", "minimum": 1},
-                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
-                "mode": {"type": "string", "enum": ["text_to_video", "image_to_video"], "default": "text_to_video"},
+                "provider": {"type": "string", "enum": ["", "grok", "muse", "gemini"], "default": ""},
+                "mode": {"type": "string", "enum": ["text_to_video", "image_to_video", "text_to_image", "image_to_image"], "default": "text_to_video"},
                 "aspect_ratio": {"type": "string", "default": ""},
                 "duration_seconds": {"type": "integer", "default": 0},
                 "resolution": {"type": "string", "default": ""},
@@ -134,7 +134,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
+                "provider": {"type": "string", "enum": ["", "grok", "muse", "gemini"], "default": ""},
                 "status": {"type": "string", "enum": ["", "queued", "running", "done", "failed", "canceled"], "default": ""},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
             },

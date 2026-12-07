@@ -1,6 +1,7 @@
 """Grok (grok.com) 视频生成 REST API 与独立 Studio 页面路由（/grok, /api/grok/*）。"""
 from __future__ import annotations
 
+import mimetypes
 import shutil
 import uuid
 from pathlib import Path
@@ -45,7 +46,7 @@ _PUBLISH_PLATFORMS = frozenset({
 
 
 class GrokAccountIn(BaseModel):
-    provider: str = "grok"       # grok | muse
+    provider: str = "grok"       # grok | muse | gemini
     name: str
     proxy: str = ""
     entry_url: str = ""          # 可选自定义网页入口地址
@@ -67,8 +68,8 @@ class GrokAccountUpdate(BaseModel):
 
 class GrokJobIn(BaseModel):
     account_id: int
-    provider: str = ""           # 空表示自动跟随所选账号引擎（grok | muse）
-    mode: str = "text_to_video"  # text_to_video | image_to_video
+    provider: str = ""           # 空表示自动跟随所选账号引擎（grok | muse | gemini）
+    mode: str = "text_to_video"  # text_to_video | image_to_video | text_to_image | image_to_image
     prompt: str = ""
     image_path: str = ""
     aspect_ratio: str = ""       # "" | 16:9 | 9:16 | 1:1 | 3:2 | 2:3
@@ -146,7 +147,7 @@ async def grok_status(provider: str = Query(default="")):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0}
-    provider_counts = {"grok": 0, "muse": 0}
+    provider_counts = {"grok": 0, "muse": 0, "gemini": 0}
     for j in jobs:
         st = j.get("status", "")
         if st in counts:
@@ -427,6 +428,19 @@ async def api_job_video(job_id: int, download: bool = Query(default=False)):
     return FileResponse(str(p), media_type="video/mp4")
 
 
+@router.get("/api/grok/jobs/{job_id}/media")
+async def api_job_media(job_id: int, download: bool = Query(default=False)):
+    """通用产物预览/下载（图片或视频，按扩展名返回 MIME）。"""
+    job = get_job(job_id)
+    if job is None or not job.get("output_path"):
+        raise HTTPException(404, "该任务暂无产物")
+    p = Path(job["output_path"])
+    if not p.is_file():
+        raise HTTPException(404, "本地产物文件不存在")
+    mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    return FileResponse(str(p), media_type=mime, filename=p.name if download else None)
+
+
 @router.get("/api/grok/jobs/{job_id}/thumb")
 async def api_job_thumb(job_id: int):
     job = get_job(job_id)
@@ -435,7 +449,7 @@ async def api_job_thumb(job_id: int):
     p = Path(job["thumb_path"])
     if not p.is_file():
         raise HTTPException(404, "封面文件不存在")
-    return FileResponse(str(p), media_type="image/jpeg")
+    return FileResponse(str(p), media_type=mimetypes.guess_type(p.name)[0] or "image/jpeg")
 
 
 @router.get("/api/grok/jobs/{job_id}/image")
@@ -486,13 +500,13 @@ async def api_send_to_publish(job_id: int, body: GrokSendPublishIn, request: Req
     desc = (body.desc or "").strip() or (job.get("prompt") or "")
     cover = (
         str(job["thumb_path"])
-        if body.use_thumb_as_cover and job.get("thumb_path") and Path(job["thumb_path"]).is_file()
+        if body.use_thumb_as_cover and job.get("media_type") != "image" and job.get("thumb_path") and Path(job["thumb_path"]).is_file()
         else ""
     )
 
     pub_in = PublishIn(
         account_id=body.account_id,
-        media_type="video",
+        media_type="images" if job.get("media_type") == "image" else "video",
         title=title,
         desc=desc,
         topics=body.topics,
@@ -519,6 +533,8 @@ async def api_send_to_remix(job_id: int, body: GrokSendRemixIn):
     job = get_job(job_id)
     if job is None or not job.get("output_path") or not Path(job["output_path"]).is_file():
         raise HTTPException(404, "该任务尚未生成有效的本地视频文件")
+    if job.get("media_type") == "image":
+        raise HTTPException(400, "图片产物不支持导入视频二创工坊")
     from app.remix.pipeline import create_project_from_source
 
     title = (body.title_override or "").strip() or (job.get("prompt") or f"Grok 成片 #{job_id}")[:60]
