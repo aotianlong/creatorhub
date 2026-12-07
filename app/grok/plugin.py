@@ -22,16 +22,16 @@ _NAV_ANCHOR_RE = re.compile(
     re.DOTALL,
 )
 _NAV_INJECT_HTML = (
-    '\n    <a class="navitem" href="/grok" data-grok-nav="1" '
+    '\n    <a class="navitem" href="/ai-video" data-grok-nav="1" '
     'style="text-decoration:none">'
     '<svg><use href="#i-film"/></svg>'
-    '<span class="nav-label">Grok 视频</span></a>'
+    '<span class="nav-label">AI 视频生成</span></a>'
 )
 
 
 def inject_grok_nav_link(html: str) -> str:
-    """在主工作台侧边栏「视频二创」按钮后注入「Grok 视频」入口（幂等，未命中锚点时原样返回）。"""
-    if not html or 'data-grok-nav="1"' in html or 'href="/grok"' in html:
+    """在主工作台侧边栏「视频二创」按钮后注入「AI 视频生成」入口（幂等，未命中锚点时原样返回）。"""
+    if not html or 'data-grok-nav="1"' in html or 'href="/ai-video"' in html:
         return html
     patched, count = _NAV_ANCHOR_RE.subn(r"\1" + _NAV_INJECT_HTML, html, count=1)
     if count == 0:

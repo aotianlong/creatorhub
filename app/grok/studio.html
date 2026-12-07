@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Grok 视频生成工作台 · CreatorHub</title>
+  <title>AI 视频生成工作台（Grok / Muse） · CreatorHub</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -16,6 +16,7 @@
       --accent: #18181b;
       --accent-fg: #ffffff;
       --brand: #2563eb;
+      --muse: #7c3aed;
       --ok: #16a34a;
       --warn: #d97706;
       --err: #dc2626;
@@ -33,6 +34,7 @@
         --accent: #eef1f7;
         --accent-fg: #0c0e13;
         --brand: #60a5fa;
+        --muse: #a78bfa;
         --ok: #22c55e;
         --warn: #f59e0b;
         --err: #ef4444;
@@ -60,17 +62,10 @@
       background: color-mix(in srgb, var(--surface) 88%, transparent);
       backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
-    .brand-tag {
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--muted);
-    }
     .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pill {
       display: inline-flex;
@@ -88,13 +83,14 @@
     .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
     .pill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
     .pill.brand { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 35%, var(--border)); }
+    .pill.muse { color: var(--muse); border-color: color-mix(in srgb, var(--muse) 40%, var(--border)); }
 
     .layout {
-      max-width: 1400px;
+      max-width: 1420px;
       margin: 0 auto;
       padding: 20px 24px 48px;
       display: grid;
-      grid-template-columns: 340px minmax(0, 1fr);
+      grid-template-columns: 350px minmax(0, 1fr);
       gap: 20px;
       align-items: start;
     }
@@ -115,6 +111,7 @@
       justify-content: space-between;
       gap: 10px;
       margin-bottom: 12px;
+      flex-wrap: wrap;
     }
     .card-hd h2 { margin: 0; font-size: 15px; font-weight: 700; }
     .sub { font-size: 12px; color: var(--muted); }
@@ -137,8 +134,9 @@
       border-color: var(--brand);
     }
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
     .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-    @media (max-width: 720px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 720px) { .grid-3, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
     .btn {
       display: inline-flex;
@@ -190,8 +188,8 @@
       margin-bottom: 10px;
       background: var(--surface-2);
     }
-    .acc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
-    .acc-name { font-weight: 700; font-size: 13px; }
+    .acc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+    .acc-name { font-weight: 700; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
     .acc-meta { font-size: 11.5px; color: var(--muted); word-break: break-all; margin-bottom: 8px; }
 
     .upload-zone {
@@ -293,8 +291,12 @@
   <header>
     <div class="brand">
       <a class="btn sm" href="/">← 返回工作台</a>
-      <h1>Grok 视频生成工作台</h1>
-      <span class="brand-tag">grok.com/imagine</span>
+      <h1>AI 视频生成工作台</h1>
+      <div class="tabs" id="provider-filter-tabs" role="tablist" aria-label="引擎筛选">
+        <button class="tab-btn active" type="button" data-provider="">全部引擎</button>
+        <button class="tab-btn" type="button" data-provider="grok">Grok (grok.com)</button>
+        <button class="tab-btn" type="button" data-provider="muse">Muse (muse.ai)</button>
+      </div>
     </div>
     <div class="header-actions">
       <span class="pill" id="stat-summary">加载中…</span>
@@ -303,28 +305,47 @@
   </header>
 
   <main class="layout">
-    <!-- 左栏：独立 Grok 账号与浏览器环境 -->
+    <!-- 左栏：独立 AI 视频账号与持久化浏览器环境 -->
     <aside>
       <section class="card">
         <div class="card-hd">
-          <h2>Grok 账号（独立 Profile）</h2>
+          <h2>AI 视频账号（独立 Profile）</h2>
           <span class="sub" id="acc-count">0 个</span>
         </div>
         <p class="sub" style="margin-top:0">
-          每个账号使用独立持久化浏览器目录与代理，不改动上游账号表。首次点击「打开浏览器登录」，在弹出窗口完成登录或人机验证后即可复用。
+          支持 <strong>Grok (grok.com/imagine)</strong> 与 <strong>Muse (muse.ai)</strong>，可复用现有 CreatorHub 账号的防检测浏览器 Profile 或使用独立 Profile，不改动上游账号表。首次点「打开浏览器登录」在弹出窗口完成登录与人机验证后即可复用。
         </p>
         <div id="acc-list"></div>
 
         <details id="add-acc-box" open style="margin-top:10px">
-          <summary style="cursor:pointer;font-size:13px;font-weight:600;margin-bottom:8px">新增 Grok 账号</summary>
+          <summary style="cursor:pointer;font-size:13px;font-weight:600;margin-bottom:8px">新增视频生成账号</summary>
           <form id="form-add-acc">
-            <div class="field">
-              <label for="acc-name">账号备注名</label>
-              <input id="acc-name" type="text" placeholder="例如：Grok 主号" required />
+            <div class="grid-2">
+              <div class="field">
+                <label for="acc-provider">生成引擎</label>
+                <select id="acc-provider">
+                  <option value="grok">Grok (grok.com)</option>
+                  <option value="muse">Muse (muse.ai)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="acc-name">账号备注名</label>
+                <input id="acc-name" type="text" placeholder="例如：Muse 美区主号" required />
+              </div>
             </div>
             <div class="field">
-              <label for="acc-proxy">代理地址（可选，支持 http / socks5）</label>
-              <input id="acc-proxy" type="text" placeholder="http://127.0.0.1:7890" />
+              <label for="acc-linked">复用现有 CreatorHub 账号 Profile（推荐）</label>
+              <select id="acc-linked">
+                <option value="0">新建独立 Profile</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="acc-proxy">代理地址（可选，留空沿用所选账号/系统代理）</label>
+              <input id="acc-proxy" type="text" placeholder="留空自动沿用系统或主账号代理" />
+            </div>
+            <div class="field">
+              <label for="acc-entry-url">自定义入口 URL（可选，留空走引擎默认地址）</label>
+              <input id="acc-entry-url" type="text" placeholder="默认：grok.com/imagine 或 muse.ai" />
             </div>
             <div class="grid-2">
               <div class="field">
@@ -333,7 +354,7 @@
               </div>
               <div class="field">
                 <label for="acc-note">说明</label>
-                <input id="acc-note" type="text" placeholder="SuperGrok / Free" />
+                <input id="acc-note" type="text" placeholder="SuperGrok / Meta US" />
               </div>
             </div>
             <button class="btn primary" type="submit" style="width:100%">创建账号</button>
@@ -342,13 +363,15 @@
       </section>
 
       <section class="card">
-        <div class="card-hd"><h2>自动化调用入口</h2></div>
+        <div class="card-hd"><h2>自动化与选择器热配置</h2></div>
         <div class="sub">
-          <p style="margin:0 0 6px">CLI：</p>
+          <p style="margin:0 0 6px">CLI（支持 Grok &amp; Muse）：</p>
           <code class="mono">.venv/bin/python -m app.grok.cli --help</code>
           <p style="margin:10px 0 6px">MCP Server（stdio）：</p>
           <code class="mono">.venv/bin/python -m app.grok.mcp_server</code>
-          <p style="margin:10px 0 0">若 grok.com 页面改版，可在 <code class="mono">data/grok/selectors.json</code> 覆写选择器。</p>
+          <p style="margin:10px 0 0">
+            选择器热覆写：<code class="mono">data/grok/selectors.json</code>（Grok）、<code class="mono">data/grok/muse_selectors.json</code>（Muse）。
+          </p>
         </div>
       </section>
     </aside>
@@ -366,7 +389,14 @@
 
         <!-- 单条生成 -->
         <form id="form-single">
-          <div class="grid-2">
+          <div class="grid-3">
+            <div class="field">
+              <label for="s-provider">生成引擎</label>
+              <select id="s-provider">
+                <option value="grok">Grok (grok.com)</option>
+                <option value="muse">Muse (muse.ai)</option>
+              </select>
+            </div>
             <div class="field">
               <label for="s-account">执行账号</label>
               <select id="s-account" required></select>
@@ -395,7 +425,7 @@
 
           <div class="field">
             <label for="s-prompt">视频提示词（Prompt）</label>
-            <textarea id="s-prompt" placeholder="描述画面运动、镜头运镜、光影风格或声音氛围，例如：Cinematic slow push-in, gentle breeze moving hair, golden hour lighting, realistic motion"></textarea>
+            <textarea id="s-prompt" placeholder="描述画面主体、运镜方式、光影风格或原生音效/对白氛围，例如：Cinematic slow push-in, gentle breeze moving hair, golden hour lighting, ambient ocean waves"></textarea>
           </div>
 
           <div class="grid-4">
@@ -427,6 +457,7 @@
                 <option value="">页面默认</option>
                 <option value="480p">480p</option>
                 <option value="720p">720p</option>
+                <option value="1080p">1080p</option>
               </select>
             </div>
             <div class="field">
@@ -434,6 +465,7 @@
               <select id="s-preset">
                 <option value="">页面默认</option>
                 <option value="normal">Normal</option>
+                <option value="cinematic">Cinematic</option>
                 <option value="fun">Fun</option>
                 <option value="custom">Custom</option>
                 <option value="spicy">Spicy</option>
@@ -443,13 +475,20 @@
 
           <div class="btn-row">
             <button class="btn brand" type="submit" id="btn-submit-single">加入生成队列</button>
-            <span class="sub">生成完成后 MP4 自动保存至 <code class="mono">media/grok/</code></span>
+            <span class="sub">成片自动保存至 <code class="mono">media/grok/</code>，可一键发送到多平台发布或视频二创</span>
           </div>
         </form>
 
         <!-- 批量队列 -->
         <form id="form-batch" class="hidden">
-          <div class="grid-2">
+          <div class="grid-3">
+            <div class="field">
+              <label for="b-provider">生成引擎</label>
+              <select id="b-provider">
+                <option value="grok">Grok (grok.com)</option>
+                <option value="muse">Muse (muse.ai)</option>
+              </select>
+            </div>
             <div class="field">
               <label for="b-account">执行账号</label>
               <select id="b-account" required></select>
@@ -458,7 +497,7 @@
               <label for="b-mode">批量模式</label>
               <select id="b-mode">
                 <option value="text_to_video">批量文生视频（每行 1 条提示词）</option>
-                <option value="image_to_video">批量图生视频（多选图片 + 逐行或统一提示词）</option>
+                <option value="image_to_video">批量图生视频（多选图片 + 逐行/统一提示词）</option>
               </select>
             </div>
           </div>
@@ -503,6 +542,7 @@
                 <option value="">页面默认</option>
                 <option value="480p">480p</option>
                 <option value="720p">720p</option>
+                <option value="1080p">1080p</option>
               </select>
             </div>
             <div class="field">
@@ -510,6 +550,7 @@
               <select id="b-preset">
                 <option value="">页面默认</option>
                 <option value="normal">Normal</option>
+                <option value="cinematic">Cinematic</option>
                 <option value="fun">Fun</option>
                 <option value="custom">Custom</option>
                 <option value="spicy">Spicy</option>
@@ -564,7 +605,7 @@
       <div class="grid-2">
         <div class="field">
           <label for="pub-topics">话题（逗号分隔）</label>
-          <input id="pub-topics" type="text" placeholder="AI视频, Grok" />
+          <input id="pub-topics" type="text" placeholder="AI视频, Muse, Grok" />
         </div>
         <div class="field">
           <label for="pub-mode">入队方式</label>
@@ -587,6 +628,7 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const state = {
+      providerFilter: "",
       accounts: [],
       jobs: [],
       pubAccounts: [],
@@ -616,6 +658,12 @@
       return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
 
+    function providerBadge(prov) {
+      return prov === "muse"
+        ? `<span class="pill muse">Muse</span>`
+        : `<span class="pill brand">Grok</span>`;
+    }
+
     function statusMeta(st) {
       return {
         logged_in: ["已登录", "ok"],
@@ -636,27 +684,45 @@
       return Math.round(bytes / 1024) + " KB";
     }
 
+    function syncAccountSelect(providerSelId, accountSelId) {
+      const prov = $(providerSelId).value;
+      const sel = $(accountSelId);
+      const prev = sel.value;
+      const filtered = state.accounts.filter((a) => (a.provider || "grok") === prov);
+      sel.innerHTML = filtered.length
+        ? filtered.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.name)} (${statusMeta(a.status)[0]})</option>`).join("")
+        : `<option value="">请先创建 ${prov === "muse" ? "Muse (muse.ai)" : "Grok"} 账号</option>`;
+      if (prev && filtered.some((a) => String(a.id) === String(prev))) {
+        sel.value = prev;
+      }
+    }
+
     function renderAccounts() {
       const list = $("acc-list");
-      $("acc-count").textContent = `${state.accounts.length} 个`;
-      if (!state.accounts.length) {
-        list.innerHTML = `<div class="sub" style="padding:10px 0">暂无 Grok 账号，请先在下方创建一个账号。</div>`;
+      const visibleAccounts = state.providerFilter
+        ? state.accounts.filter((a) => (a.provider || "grok") === state.providerFilter)
+        : state.accounts;
+      $("acc-count").textContent = `${visibleAccounts.length} / ${state.accounts.length} 个`;
+      if (!visibleAccounts.length) {
+        list.innerHTML = `<div class="sub" style="padding:10px 0">当前筛选下暂无账号，请在下方创建一个 Grok 或 Muse 账号。</div>`;
       } else {
-        list.innerHTML = state.accounts.map((a) => {
+        list.innerHTML = visibleAccounts.map((a) => {
           const [label, cls] = statusMeta(a.status);
           return `
             <div class="acc-item">
               <div class="acc-top">
-                <span class="acc-name">#${a.id} ${esc(a.name)}</span>
+                <span class="acc-name">${providerBadge(a.provider)} #${a.id} ${esc(a.name)}</span>
                 <span class="pill ${cls}">${esc(label)}</span>
               </div>
               <div class="acc-meta">
-                代理：${esc(a.proxy || "直连/系统代理")}<br>
-                时区：${esc(a.timezone_id)}${a.note ? " · " + esc(a.note) : ""}
+                Profile：${a.linked_account_id ? `复用 ${esc(a.linked_account_label || ("账号 #" + a.linked_account_id))}` : "独立目录"}<br>
+                入口：${esc(a.effective_entry_url || a.provider_site || "")}<br>
+                代理：${esc(a.proxy || "沿用主账号/系统代理")} · 时区：${esc(a.timezone_id)}${a.note ? " · " + esc(a.note) : ""}
               </div>
               <div class="btn-row">
                 <button class="btn sm primary" type="button" onclick="openLogin(${a.id})">打开浏览器登录</button>
                 <button class="btn sm" type="button" onclick="verifyLogin(${a.id})">检测登录态</button>
+                <button class="btn sm" type="button" onclick="editLinkedProfile(${a.id})">切换Profile</button>
                 <button class="btn sm" type="button" onclick="editProxy(${a.id})">代理</button>
                 <button class="btn sm" type="button" onclick="closeBrowser(${a.id})">关窗口</button>
                 <button class="btn sm danger" type="button" onclick="delAccount(${a.id})">删</button>
@@ -666,16 +732,8 @@
         }).join("");
       }
 
-      for (const selId of ["s-account", "b-account"]) {
-        const sel = $(selId);
-        const prev = sel.value;
-        sel.innerHTML = state.accounts.length
-          ? state.accounts.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.name)} (${statusMeta(a.status)[0]})</option>`).join("")
-          : `<option value="">请先创建 Grok 账号</option>`;
-        if (prev && state.accounts.some((a) => String(a.id) === String(prev))) {
-          sel.value = prev;
-        }
-      }
+      syncAccountSelect("s-provider", "s-account");
+      syncAccountSelect("b-provider", "b-account");
     }
 
     function accountName(id) {
@@ -686,7 +744,11 @@
     function renderJobs() {
       const box = $("jobs-list");
       const filter = $("filter-status").value;
-      const rows = filter ? state.jobs.filter((j) => j.status === filter) : state.jobs;
+      const rows = state.jobs.filter((j) => {
+        if (state.providerFilter && (j.provider || "grok") !== state.providerFilter) return false;
+        if (filter && j.status !== filter) return false;
+        return true;
+      });
       if (!rows.length) {
         box.innerHTML = `<div class="sub" style="padding:18px 0">暂无任务记录。</div>`;
         return;
@@ -721,6 +783,7 @@
             <div class="job-body">
               <div class="job-head">
                 <div class="btn-row" style="gap:6px">
+                  ${providerBadge(j.provider)}
                   <span class="pill ${stCls}">#${j.id} ${esc(stLabel)}</span>
                   <span class="pill">${modeLabel}</span>
                   ${pubNote}
@@ -747,15 +810,25 @@
 
     async function refreshAll(silent = false) {
       try {
-        const [accData, jobData, stData] = await Promise.all([
+        const [accData, jobData, stData, pubAccData] = await Promise.all([
           api("/api/grok/accounts"),
           api("/api/grok/jobs?limit=150"),
           api("/api/grok/status"),
+          api("/api/grok/publish-accounts").catch(() => ({ accounts: [] })),
         ]);
         state.accounts = accData.accounts || [];
         state.jobs = jobData.jobs || [];
+        state.pubAccounts = pubAccData.accounts || [];
+        const linkedSel = $("acc-linked");
+        if (linkedSel) {
+          const prev = linkedSel.value;
+          linkedSel.innerHTML = `<option value="0">新建独立 Profile</option>` +
+            state.pubAccounts.map((p) => `<option value="${p.id}">复用 [${esc(p.platform)}] ${esc(p.nickname)} (#${p.id})</option>`).join("");
+          if (prev) linkedSel.value = prev;
+        }
         const c = stData.job_counts || {};
-        $("stat-summary").textContent = `运行 ${c.running || 0} · 排队 ${c.queued || 0} · 完成 ${c.done || 0} · 失败 ${c.failed || 0}`;
+        const pc = stData.provider_job_counts || {};
+        $("stat-summary").textContent = `运行 ${c.running || 0} · 排队 ${c.queued || 0} · 完成 ${c.done || 0} (Grok ${pc.grok || 0} / Muse ${pc.muse || 0})`;
         renderAccounts();
         renderJobs();
       } catch (err) {
@@ -785,6 +858,27 @@
       } catch (e) { toast(e.message); }
     }
 
+    async function editLinkedProfile(id) {
+      const acc = state.accounts.find((a) => a.id === id);
+      const hint = state.pubAccounts.map((p) => `${p.id}: [${p.platform}] ${p.nickname}`).join("\n");
+      const next = prompt(
+        `输入要复用的 CreatorHub 账号 ID（填 0 表示使用独立 Profile）：\n${hint}`,
+        String(acc ? (acc.linked_account_id || 0) : 0)
+      );
+      if (next === null) return;
+      const lid = Number(next.trim() || 0);
+      if (!Number.isInteger(lid) || lid < 0) { toast("请输入有效的非负整数账号 ID"); return; }
+      try {
+        await api(`/api/grok/accounts/${id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ linked_account_id: lid }),
+        });
+        toast(lid > 0 ? `已切换为复用账号 #${lid} 的 Profile` : "已切换为独立 Profile");
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
     async function editProxy(id) {
       const acc = state.accounts.find((a) => a.id === id);
       const next = prompt("输入新的代理地址（留空表示直连/系统代理）：", acc ? acc.proxy : "");
@@ -801,7 +895,7 @@
     }
 
     async function delAccount(id) {
-      if (!confirm(`确认删除 Grok 账号 #${id}？（本地浏览器 Profile 可在删除后手动清理）`)) return;
+      if (!confirm(`确认删除账号 #${id}？（本地浏览器 Profile 可在删除后手动清理）`)) return;
       try {
         await api(`/api/grok/accounts/${id}`, { method: "DELETE" });
         toast("账号已删除");
@@ -826,8 +920,7 @@
     }
 
     async function deleteJob(id) {
-      const delFiles = confirm(`删除任务 #${id} 记录？点击「确定」仅删记录，如需同时删本地 MP4 请手动清理或用 API。`) ? false : null;
-      if (delFiles === null) return;
+      if (!confirm(`删除任务 #${id} 记录？`)) return;
       try {
         await api(`/api/grok/jobs/${id}?delete_files=false`, { method: "DELETE" });
         toast(`已删除任务 #${id}`);
@@ -878,10 +971,26 @@
       return await api("/api/grok/upload-image", { method: "POST", body: fd });
     }
 
-    // Tabs
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
+    // Top provider filter tabs
+    document.querySelectorAll("#provider-filter-tabs .tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("#provider-filter-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.providerFilter = btn.dataset.provider || "";
+        if (state.providerFilter) {
+          $("acc-provider").value = state.providerFilter;
+          $("s-provider").value = state.providerFilter;
+          $("b-provider").value = state.providerFilter;
+        }
+        renderAccounts();
+        renderJobs();
+      });
+    });
+
+    // Single / Batch pane tabs
+    document.querySelectorAll("[data-pane]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-pane]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         const pane = btn.dataset.pane;
         $("form-single").classList.toggle("hidden", pane !== "single");
@@ -889,6 +998,8 @@
       });
     });
 
+    $("s-provider").addEventListener("change", () => syncAccountSelect("s-provider", "s-account"));
+    $("b-provider").addEventListener("change", () => syncAccountSelect("b-provider", "b-account"));
     $("b-mode").addEventListener("change", () => {
       $("b-images-wrap").classList.toggle("hidden", $("b-mode").value !== "image_to_video");
     });
@@ -946,15 +1057,19 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            provider: $("acc-provider").value,
             name: $("acc-name").value.trim(),
+            linked_account_id: Number($("acc-linked").value || 0),
             proxy: $("acc-proxy").value.trim(),
+            entry_url: $("acc-entry-url").value.trim(),
             timezone_id: $("acc-tz").value.trim() || "America/Los_Angeles",
             note: $("acc-note").value.trim(),
           }),
         });
         $("acc-name").value = "";
+        $("acc-entry-url").value = "";
         $("acc-note").value = "";
-        toast("Grok 账号已创建");
+        toast("账号已创建");
         await refreshAll(true);
       } catch (err) { toast(err.message); }
     });
@@ -962,13 +1077,14 @@
     $("form-single").addEventListener("submit", async (e) => {
       e.preventDefault();
       const accId = Number($("s-account").value);
-      if (!accId) { toast("请先创建并选择 Grok 账号"); return; }
+      if (!accId) { toast("请先创建并选择对应引擎的账号"); return; }
       try {
         const res = await api("/api/grok/jobs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             account_id: accId,
+            provider: $("s-provider").value,
             mode: $("s-mode").value,
             prompt: $("s-prompt").value.trim(),
             image_path: $("s-image-path").value.trim(),
@@ -978,7 +1094,7 @@
             video_preset: $("s-preset").value,
           }),
         });
-        toast(`已加入生成队列（任务 #${res.job.id}）`);
+        toast(`已加入生成队列（任务 #${res.job.id} · ${res.job.provider_label}）`);
         await refreshAll(true);
       } catch (err) { toast(err.message); }
     });
@@ -986,7 +1102,7 @@
     $("form-batch").addEventListener("submit", async (e) => {
       e.preventDefault();
       const accId = Number($("b-account").value);
-      if (!accId) { toast("请先创建并选择 Grok 账号"); return; }
+      if (!accId) { toast("请先创建并选择对应引擎的账号"); return; }
       const mode = $("b-mode").value;
       const lines = $("b-prompts").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       let items = [];
@@ -1007,6 +1123,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             account_id: accId,
+            provider: $("b-provider").value,
             mode,
             aspect_ratio: $("b-ratio").value,
             duration_seconds: Number($("b-dur").value || 0),

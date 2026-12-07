@@ -40,83 +40,71 @@ _log = logging.getLogger("creatorhub.grok.browser")
 
 _DEFAULT_SELECTORS: dict[str, tuple[str, ...]] = {
     "prompt_input": (
-        'textarea[placeholder*="Imagine" i]',
-        'textarea[placeholder*="video" i]',
-        'textarea[placeholder*="Describe" i]',
-        'textarea[placeholder*="Type to imagine" i]',
-        'textarea[placeholder*="想象"]',
-        'textarea[placeholder*="描述"]',
-        'textarea[placeholder*="视频"]',
+        'main div[contenteditable="true"][aria-label="Message Grok"]',
+        'div[contenteditable="true"][aria-label="Message Grok"]',
+        'main div[contenteditable="true"][role="textbox"]',
         'div[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"][data-placeholder]',
-        'div[contenteditable="true"]',
-        'textarea',
+        'main textarea[placeholder*="Imagine" i]',
+        'main textarea[placeholder*="video" i]',
+        'main textarea[placeholder*="Describe" i]',
+        'main div[contenteditable="true"]',
+        'main textarea',
     ),
     "video_mode_trigger": (
-        'button[role="tab"]:has-text("Video")',
-        'button[role="tab"]:has-text("视频")',
-        'button:has-text("Video")',
-        'button:has-text("Make video")',
-        'button:has-text("视频")',
-        'button:has-text("生成视频")',
-        '[role="menuitem"]:has-text("Video")',
-        '[role="option"]:has-text("Video")',
-        '[data-testid*="video" i]',
+        'main button:text-is("Create a video")',
+        'main [role="button"]:text-is("Create a video")',
+        'main :text-is("Create a video")',
+        'main button[role="tab"]:text-is("Video")',
+        'main button:text-is("Video")',
+        'main button:text-is("Make video")',
+        'main button[role="tab"]:text-is("视频")',
+        'main button:text-is("生成视频")',
     ),
     "settings_trigger": (
-        'button[aria-label*="Settings" i]',
-        'button[aria-label*="Aspect" i]',
-        'button[aria-label*="Ratio" i]',
-        'button[aria-label*="Options" i]',
-        'button[aria-label*="Duration" i]',
-        'button[aria-label*="设置"]',
-        'button[aria-label*="比例"]',
-        'button:has-text("16:9")',
-        'button:has-text("9:16")',
-        'button:has-text("1:1")',
-        'button:has-text("2:3")',
-        'button:has-text("3:2")',
+        'main button[aria-label="Video options"]',
+        'main button[aria-label*="Video options" i]',
+        'main button[aria-label="Image options"]',
+        'main button[aria-label*="options" i]',
+        'main button[aria-label*="Settings" i]',
+        'main button[aria-label*="Aspect" i]',
+        'main button[aria-label*="Duration" i]',
     ),
     "file_input": (
         'input[type="file"][accept*="image" i]',
         'input[type="file"]',
     ),
     "attach_button": (
-        'button[aria-label*="Attach" i]',
-        'button[aria-label*="Upload" i]',
-        'button[aria-label*="Add image" i]',
-        'button[aria-label*="Image" i]',
-        'button[aria-label*="上传"]',
-        'button[aria-label*="添加图片"]',
-        'button:has-text("Upload")',
-        'button:has-text("上传")',
+        'main button[aria-label="Add files, skills, and connectors"]',
+        'main button[aria-label*="Add files" i]',
+        'main button[aria-label*="Attach" i]',
+        'main button[aria-label*="Upload" i]',
+        'main button[aria-label*="Add image" i]',
+    ),
+    "upload_menu_item": (
+        '[role="menuitem"]:has-text("Upload a file")',
+        '[role="menuitem"]:has-text("Upload")',
+        '[role="menuitem"]:has-text("上传")',
     ),
     "submit_button": (
-        'button[aria-label*="Make video" i]',
-        'button[aria-label*="Generate" i]',
-        'button[aria-label*="Submit" i]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送"]',
-        'button[aria-label*="生成"]',
-        'button:has-text("Make video")',
-        'button:has-text("Generate video")',
-        'button:has-text("Generate")',
-        'button:has-text("生成视频")',
-        'button[type="submit"]',
+        'main button[aria-label="Submit"]',
+        'main button[aria-label="Send"]',
+        'main button[aria-label*="Submit" i]',
+        'main button[aria-label*="Make video" i]',
+        'main button[aria-label*="Generate" i]',
+        'main button[type="submit"]',
     ),
     "make_video_from_image": (
-        'button:has-text("Make video")',
-        'button:has-text("Animate")',
-        'button:has-text("生成视频")',
-        'button[aria-label*="Make video" i]',
-        'button[aria-label*="Video" i]',
+        'main button:text-is("Make video")',
+        'main button:text-is("Animate")',
+        'main button:text-is("生成视频")',
+        'main button[aria-label*="Make video" i]',
     ),
     "download_button": (
-        'button[aria-label*="Download" i]',
-        'a[aria-label*="Download" i]',
-        'a[download]',
-        'button:has-text("Download")',
-        'button:has-text("下载")',
+        'main button[aria-label*="Download" i]',
+        'main a[aria-label*="Download" i]',
+        'main a[download]',
+        'main button:text-is("Download")',
+        'main button:text-is("下载")',
     ),
 }
 
@@ -215,7 +203,7 @@ async def _dump_debug(page, tag: str) -> str:
         except Exception:
             png = ""
         try:
-            text = await page.locator("body").inner_text()
+            text = await page.locator("body").inner_text(timeout=5000)
         except Exception:
             text = ""
         try:
@@ -232,7 +220,7 @@ async def _dump_debug(page, tag: str) -> str:
 
 async def _body_text_lower(page) -> str:
     try:
-        return (await page.locator("body").inner_text() or "").lower()
+        return (await page.locator("body").inner_text(timeout=5000) or "").lower()
     except Exception:
         return ""
 
@@ -316,6 +304,24 @@ async def _has_visible_any(page, selectors: tuple[str, ...]) -> bool:
     return False
 
 
+async def _wait_for_prompt_ready(
+    page,
+    selectors: tuple[str, ...],
+    *,
+    timeout_seconds: int = 35,
+    cancel_event: asyncio.Event | None = None,
+) -> bool:
+    """等待 Next.js / React SPA 水合完成并渲染出可见提示词输入框。"""
+    deadline = asyncio.get_running_loop().time() + max(5, int(timeout_seconds))
+    while asyncio.get_running_loop().time() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if await _has_visible_any(page, selectors):
+            return True
+        await human_wait(page, 1000)
+    return await _has_visible_any(page, selectors)
+
+
 async def _wait_for_manual_verification(
     page,
     on_stage=None,
@@ -343,6 +349,31 @@ async def _wait_for_manual_verification(
     return f"needs_verify:页面持续停留在安全验证（{verify}），请在浏览器窗口手动通过后重试"
 
 
+async def _goto_with_retry(
+    page,
+    url: str,
+    *,
+    wait_until: str = "domcontentloaded",
+    timeout: int = 45000,
+    attempts: int = 4,
+) -> None:
+    """导航并在遇到 Linux/代理环境偶发 net::ERR_NETWORK_CHANGED 时自动重试。"""
+    last_exc: Exception | None = None
+    for idx in range(max(1, attempts)):
+        try:
+            await page.goto(url, wait_until=wait_until, timeout=timeout)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts and "ERR_NETWORK_CHANGED" in str(exc):
+                _log.info("导航 %s 遇到瞬时 ERR_NETWORK_CHANGED，1.5s 后自动重试", url)
+                await asyncio.sleep(1.5)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+
+
 async def open_grok_login_window(mgr: BrowserManager, account: dict[str, Any]) -> tuple[Any, Any]:
     """打开有头浏览器窗口跳转到 grok.com/imagine，供用户手动登录与处理验证。"""
     identity = build_grok_identity(account)
@@ -350,7 +381,7 @@ async def open_grok_login_window(mgr: BrowserManager, account: dict[str, Any]) -
     pages = list(getattr(ctx, "pages", ()) or ())
     page = pages[0] if pages else await ctx.new_page()
     try:
-        await page.goto(GROK_IMAGINE_URL, wait_until="domcontentloaded", timeout=45000)
+        await _goto_with_retry(page, GROK_IMAGINE_URL, wait_until="commit", timeout=25000)
     except Exception as exc:
         _log.warning("打开 grok.com/imagine 初始加载超时（窗口保持打开供手动操作）: %r", exc)
     return ctx, page
@@ -430,11 +461,12 @@ async def _collect_dom_video_urls(page) -> list[str]:
 
 
 async def _try_select_video_mode(page) -> bool:
-    """尽量将 Grok Imagine 切换到 Video 生成模式。"""
+    """将 Grok 切换到 Video 生成模式（严格限定主区域，绝不点击侧边栏历史对话）。"""
+    # 1. 直接匹配主区域的「Create a video」/「Video」按钮
     for sel in load_selectors("video_mode_trigger"):
         try:
             loc = page.locator(sel)
-            for idx in range(min(await loc.count(), 6)):
+            for idx in range(min(await loc.count(), 4)):
                 cand = loc.nth(idx)
                 if not await cand.is_visible():
                     continue
@@ -443,10 +475,27 @@ async def _try_select_video_mode(page) -> bool:
                 if aria_sel == "true" or data_state in {"active", "on", "checked"}:
                     return True
                 await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=2500)
-                await human_wait(page, 600)
+                await human_wait(page, 800)
                 return True
         except Exception:
             continue
+
+    # 2. 兜底：通过「+ (Add files, skills, and connectors) -> Skills -> Video」激活 Video 技能
+    try:
+        if await human_click_first(page, load_selectors("attach_button"), timeout=2500):
+            await human_wait(page, 500)
+            skills_item = page.locator('[role="menuitem"]:has-text("Skills")').first
+            if await skills_item.count() and await skills_item.is_visible():
+                await skills_item.hover(timeout=2000)
+                await human_wait(page, 500)
+                vid_item = page.locator('[role="menuitem"]:has-text("Video")').first
+                if await vid_item.count() and await vid_item.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(vid_item, page=page, timeout=2500)
+                    await human_wait(page, 700)
+                    return True
+            await page.keyboard.press("Escape")
+    except Exception:
+        pass
     return False
 
 
@@ -523,41 +572,55 @@ async def _upload_reference_image(page, image_path: str) -> bool:
             continue
 
     try:
-        async with page.expect_file_chooser(timeout=6000) as fc_info:
-            clicked = await human_click_first(page, load_selectors("attach_button"), timeout=3000)
-            if not clicked:
-                raise RuntimeError("未找到参考图上传按钮")
-        chooser = await fc_info.value
-        await chooser.set_files(resolved)
-        await human_wait(page, 1500)
-        return True
+        if await human_click_first(page, load_selectors("attach_button"), timeout=3000):
+            await human_wait(page, 500)
+            async with page.expect_file_chooser(timeout=6000) as fc_info:
+                clicked_menu = await human_click_first(page, load_selectors("upload_menu_item"), timeout=3000)
+                if not clicked_menu:
+                    raise RuntimeError("未找到 Upload a file 菜单项")
+            chooser = await fc_info.value
+            await chooser.set_files(resolved)
+            await human_wait(page, 1800)
+            return True
     except Exception as exc:
-        _log.warning("Grok 参考图 file chooser 上传未命中: %r", exc)
-        return False
+        _log.warning("Grok 参考图菜单上传未命中: %r", exc)
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+    return False
 
 
 async def _fill_prompt_and_submit(page, prompt: str) -> bool:
-    """填入提示词并提交视频生成。"""
+    """填入提示词并提交视频生成（保护 TipTap/ProseMirror 内的 Video 技能胶囊不被清空）。"""
     prompt_sels = load_selectors("prompt_input")
     if prompt:
-        filled = bool(await human_fill_first(page, prompt_sels, prompt, clear=True, timeout=5000))
-        if not filled:
-            # 兜底：聚焦第一个可见输入框并输入
-            for sel in prompt_sels:
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.count() and await loc.is_visible():
-                        await loc.click(timeout=3000)
-                        await page.keyboard.insert_text(prompt)
-                        filled = True
-                        break
-                except Exception:
+        filled = False
+        for sel in prompt_sels:
+            try:
+                loc = page.locator(sel).first
+                if not await loc.count() or not await loc.is_visible():
                     continue
+                tag = await loc.evaluate("el => el.tagName.toLowerCase()")
+                if tag == "textarea":
+                    await loc.click(timeout=3000)
+                    await loc.fill(prompt, timeout=5000)
+                else:
+                    # ProseMirror/TipTap 内部含 Video 胶囊节点：严禁 Ctrl+A Backspace 清空胶囊，
+                    # 直接点击并把光标移到末尾后插入文本
+                    await loc.click(timeout=3000)
+                    await human_wait(page, 200)
+                    await page.keyboard.press("End")
+                    await page.keyboard.insert_text(prompt)
+                filled = True
+                break
+            except Exception:
+                continue
         if not filled:
             return False
         await human_wait(page, 600)
 
-    # 优先点击明确的提交/生成按钮
+    # 优先点击主区域内可用的提交按钮
     for sel in load_selectors("submit_button"):
         try:
             loc = page.locator(sel)
@@ -591,12 +654,16 @@ async def _download_video_to_file(
     ctx,
     video_url: str,
     dest_path: Path,
+    *,
+    referer: str = GROK_IMAGINE_URL,
+    download_selectors: tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     """3 层兜底下载生成的 MP4：下载按钮 -> ctx.request 鉴权拉取 -> 页面内 fetch/blob。"""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dl_sels = download_selectors if download_selectors is not None else load_selectors("download_button")
 
     # 方式 1：点击页面原生 Download 按钮触发浏览器下载事件
-    for sel in load_selectors("download_button"):
+    for sel in dl_sels:
         try:
             loc = page.locator(sel)
             for idx in range(await loc.count() - 1, -1, -1):
@@ -620,7 +687,7 @@ async def _download_video_to_file(
         try:
             resp = await ctx.request.get(
                 video_url,
-                headers={"Referer": GROK_IMAGINE_URL},
+                headers={"Referer": referer},
                 timeout=90000,
             )
             if resp.ok:
@@ -772,8 +839,9 @@ async def generate_grok_video(
 
     page.on("response", _on_response)
     try:
-        await _notify_stage(on_stage, "正在打开 grok.com/imagine…")
-        await page.goto(GROK_IMAGINE_URL, wait_until="domcontentloaded", timeout=45000)
+        entry_url = str(account.get("entry_url") or "").strip() or GROK_HOME_URL
+        await _notify_stage(on_stage, f"正在打开 {entry_url} …")
+        await _goto_with_retry(page, entry_url, wait_until="commit", timeout=30000)
         await human_wait(page, 3000)
 
         verify_err = await _wait_for_manual_verification(
@@ -796,6 +864,39 @@ async def generate_grok_video(
                 error=f"logged_out:Grok 账号未登录（{login_detail}），请先点击「打开浏览器登录」完成登录",
                 debug_snapshot=snap,
                 account_status="expired",
+            )
+
+        await _notify_stage(on_stage, "正在等待 Grok Imagine 界面加载完成…")
+        if not await _wait_for_prompt_ready(
+            page, load_selectors("prompt_input"), timeout_seconds=35, cancel_event=cancel_event
+        ):
+            # 再检查一次是否在 SPA 水合后跳到了登录页或安全验证
+            verify_err = await _wait_for_manual_verification(
+                page, on_stage=on_stage, cancel_event=cancel_event, max_wait_seconds=90
+            )
+            if verify_err:
+                snap = await _dump_debug(page, f"verify_late_{job_id}")
+                return GrokGenerationResult(
+                    ok=False,
+                    error=verify_err,
+                    debug_snapshot=snap,
+                    account_status="needs_verify" if verify_err.startswith("needs_verify:") else "",
+                )
+            logged_in2, login_detail2 = await _is_logged_in(page, ctx)
+            if not logged_in2:
+                snap = await _dump_debug(page, f"loggedout_late_{job_id}")
+                return GrokGenerationResult(
+                    ok=False,
+                    error=f"logged_out:Grok 账号未登录（{login_detail2}），请先点击「打开浏览器登录」完成登录",
+                    debug_snapshot=snap,
+                    account_status="expired",
+                )
+            snap = await _dump_debug(page, f"no_prompt_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                error="Grok Imagine 页面加载超时，未渲染出提示词输入框（已保存诊断快照）",
+                debug_snapshot=snap,
+                account_status="logged_in",
             )
 
         # 记录提交前页面上已有的历史视频 URL，避免误下载旧作品

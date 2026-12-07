@@ -20,17 +20,43 @@ import httpx
 TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "grok_status",
-        "description": "获取 Grok 视频生成队列状态、账号数量与各状态任务统计",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "获取 AI 视频生成队列状态（支持按 provider=grok|muse 筛选）、账号数量与任务统计",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""}},
+            "additionalProperties": False,
+        },
     },
     {
         "name": "grok_list_accounts",
-        "description": "列出所有独立 Grok 账号及其登录状态、代理和独立浏览器 Profile 信息",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "列出所有独立 AI 视频账号（Grok / Meta Muse）及其登录状态、代理和独立浏览器 Profile 信息",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "grok_create_account",
+        "description": "创建一个独立 Grok (grok.com) 或 Muse (muse.ai) 视频生成账号及持久化浏览器 Profile",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {"type": "string", "enum": ["grok", "muse"], "default": "grok"},
+                "name": {"type": "string"},
+                "proxy": {"type": "string", "default": ""},
+                "entry_url": {"type": "string", "default": ""},
+                "linked_account_id": {"type": "integer", "minimum": 0, "default": 0, "description": ">0 时复用对应 CreatorHub 平台账号的浏览器 Profile"},
+                "timezone_id": {"type": "string", "default": "America/Los_Angeles"},
+                "note": {"type": "string", "default": ""},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "grok_open_login",
-        "description": "在有头浏览器窗口中打开 grok.com/imagine 供人工完成登录或人机验证",
+        "description": "在有头浏览器窗口中打开账号对应的网页（grok.com/imagine 或 muse.ai）供人工完成登录或人机验证",
         "inputSchema": {
             "type": "object",
             "properties": {"account_id": {"type": "integer", "minimum": 1}},
@@ -40,7 +66,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "grok_verify_login",
-        "description": "检测指定 Grok 账号当前是否已完成登录",
+        "description": "检测指定 Grok 或 Muse 账号当前是否已完成登录",
         "inputSchema": {
             "type": "object",
             "properties": {"account_id": {"type": "integer", "minimum": 1}},
@@ -50,18 +76,19 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "grok_generate_video",
-        "description": "提交一条 grok.com 视频生成任务（支持文生视频 text_to_video 与图生视频 image_to_video），完成后自动下载 MP4 到本地 media/grok/",
+        "description": "提交一条 Grok 或 Meta Muse 网页视频生成任务（支持文生视频与图生视频），完成后自动下载 MP4 到本地 media/grok/",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "account_id": {"type": "integer", "minimum": 1},
+                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
                 "mode": {"type": "string", "enum": ["text_to_video", "image_to_video"], "default": "text_to_video"},
                 "prompt": {"type": "string", "default": ""},
                 "image_path": {"type": "string", "default": "", "description": "本地参考图绝对路径（图生视频必填）"},
                 "aspect_ratio": {"type": "string", "enum": ["", "16:9", "9:16", "1:1", "3:2", "2:3"], "default": ""},
                 "duration_seconds": {"type": "integer", "minimum": 0, "maximum": 30, "default": 0},
-                "resolution": {"type": "string", "enum": ["", "480p", "720p"], "default": ""},
-                "video_preset": {"type": "string", "enum": ["", "normal", "fun", "custom", "spicy"], "default": ""},
+                "resolution": {"type": "string", "enum": ["", "480p", "720p", "1080p"], "default": ""},
+                "video_preset": {"type": "string", "enum": ["", "normal", "cinematic", "fun", "custom", "spicy"], "default": ""},
                 "timeout_seconds": {"type": "integer", "minimum": 60, "maximum": 1800, "default": 300},
             },
             "required": ["account_id"],
@@ -70,11 +97,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "grok_create_batch",
-        "description": "批量提交多条 Grok 视频生成任务到队列，依次生成并自动下载 MP4",
+        "description": "批量提交多条 Grok 或 Meta Muse 视频生成任务到队列，依次生成并自动下载 MP4",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "account_id": {"type": "integer", "minimum": 1},
+                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
                 "mode": {"type": "string", "enum": ["text_to_video", "image_to_video"], "default": "text_to_video"},
                 "aspect_ratio": {"type": "string", "default": ""},
                 "duration_seconds": {"type": "integer", "default": 0},
@@ -102,10 +130,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "grok_list_jobs",
-        "description": "查询 Grok 视频生成任务列表",
+        "description": "查询 AI 视频生成任务列表（支持按 provider=grok|muse 与 status 筛选）",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "provider": {"type": "string", "enum": ["", "grok", "muse"], "default": ""},
                 "status": {"type": "string", "enum": ["", "queued", "running", "done", "failed", "canceled"], "default": ""},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
             },
@@ -205,9 +234,13 @@ async def local_request(base: str, method: str, path: str, payload: dict | None 
 async def dispatch_tool(base: str, name: str, arguments: dict[str, Any]) -> Any:
     args = dict(arguments or {})
     if name == "grok_status":
-        return await local_request(base, "GET", "/api/grok/status")
+        pv = str(args.get("provider") or "")
+        return await local_request(base, "GET", f"/api/grok/status?provider={pv}")
     if name == "grok_list_accounts":
-        return await local_request(base, "GET", "/api/grok/accounts")
+        pv = str(args.get("provider") or "")
+        return await local_request(base, "GET", f"/api/grok/accounts?provider={pv}")
+    if name == "grok_create_account":
+        return await local_request(base, "POST", "/api/grok/accounts", args)
     if name == "grok_open_login":
         return await local_request(base, "POST", f"/api/grok/accounts/{int(args['account_id'])}/open-login")
     if name == "grok_verify_login":
@@ -217,9 +250,10 @@ async def dispatch_tool(base: str, name: str, arguments: dict[str, Any]) -> Any:
     if name == "grok_create_batch":
         return await local_request(base, "POST", "/api/grok/jobs/batch", args)
     if name == "grok_list_jobs":
+        pv = str(args.get("provider") or "")
         st = str(args.get("status") or "")
         lim = int(args.get("limit") or 30)
-        return await local_request(base, "GET", f"/api/grok/jobs?status={st}&limit={lim}")
+        return await local_request(base, "GET", f"/api/grok/jobs?provider={pv}&status={st}&limit={lim}")
     if name == "grok_get_job":
         return await local_request(base, "GET", f"/api/grok/jobs/{int(args['job_id'])}")
     if name == "grok_cancel_job":

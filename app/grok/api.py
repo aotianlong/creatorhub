@@ -16,6 +16,7 @@ from app.db import get_session
 from app.models import DouyinAccount
 
 from .store import (
+    PROVIDER_META,
     append_publish_task_id,
     create_account,
     create_batch_jobs,
@@ -44,8 +45,11 @@ _PUBLISH_PLATFORMS = frozenset({
 
 
 class GrokAccountIn(BaseModel):
+    provider: str = "grok"       # grok | muse
     name: str
     proxy: str = ""
+    entry_url: str = ""          # 可选自定义网页入口地址
+    linked_account_id: int = 0   # >0 时复用对应 CreatorHub 账号的浏览器 Profile 与原生指纹
     timezone_id: str = "America/Los_Angeles"
     locale: str = "en-US"
     note: str = ""
@@ -54,6 +58,8 @@ class GrokAccountIn(BaseModel):
 class GrokAccountUpdate(BaseModel):
     name: str | None = None
     proxy: str | None = None
+    entry_url: str | None = None
+    linked_account_id: int | None = None
     timezone_id: str | None = None
     locale: str | None = None
     note: str | None = None
@@ -61,18 +67,20 @@ class GrokAccountUpdate(BaseModel):
 
 class GrokJobIn(BaseModel):
     account_id: int
+    provider: str = ""           # 空表示自动跟随所选账号引擎（grok | muse）
     mode: str = "text_to_video"  # text_to_video | image_to_video
     prompt: str = ""
     image_path: str = ""
     aspect_ratio: str = ""       # "" | 16:9 | 9:16 | 1:1 | 3:2 | 2:3
     duration_seconds: int = 0    # 0=默认
-    resolution: str = ""         # "" | 480p | 720p
-    video_preset: str = ""       # "" | normal | fun | custom | spicy
+    resolution: str = ""         # "" | 480p | 720p | 1080p
+    video_preset: str = ""       # "" | normal | fun | custom | spicy | cinematic
     timeout_seconds: int = 300
 
 
 class GrokBatchItemIn(BaseModel):
     account_id: int | None = None
+    provider: str = ""
     mode: str = ""
     prompt: str = ""
     image_path: str = ""
@@ -85,6 +93,7 @@ class GrokBatchItemIn(BaseModel):
 
 class GrokBatchIn(BaseModel):
     account_id: int
+    provider: str = ""
     mode: str = "text_to_video"
     aspect_ratio: str = ""
     duration_seconds: int = 0
@@ -113,6 +122,7 @@ class GrokSendRemixIn(BaseModel):
 
 # ─────────────────────────── Studio Web Page ───────────────────────────
 
+@router.get("/ai-video", response_class=HTMLResponse)
 @router.get("/grok", response_class=HTMLResponse)
 async def grok_studio_page():
     html = _STUDIO_HTML_PATH.read_text(encoding="utf-8")
@@ -129,51 +139,76 @@ async def grok_studio_page():
 # ─────────────────────────── Status & Accounts ───────────────────────────
 
 @router.get("/api/grok/status")
-async def grok_status():
-    accounts = list_accounts()
-    jobs = list_jobs(limit=200)
+async def grok_status(provider: str = Query(default="")):
+    try:
+        accounts = list_accounts(provider=provider)
+        jobs = list_jobs(provider=provider, limit=200)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     counts = {"queued": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0}
+    provider_counts = {"grok": 0, "muse": 0}
     for j in jobs:
         st = j.get("status", "")
         if st in counts:
             counts[st] += 1
+        pv = j.get("provider", "grok")
+        if pv in provider_counts:
+            provider_counts[pv] += 1
     return {
+        "providers": PROVIDER_META,
         "worker": grok_worker.status_summary(),
         "account_count": len(accounts),
         "logged_in_count": sum(1 for a in accounts if a.get("status") == "logged_in"),
         "job_counts": counts,
+        "provider_job_counts": provider_counts,
     }
 
 
 @router.get("/api/grok/accounts")
-async def api_list_accounts():
-    return {"accounts": list_accounts()}
+async def api_list_accounts(provider: str = Query(default="")):
+    try:
+        return {"accounts": list_accounts(provider=provider), "providers": PROVIDER_META}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @router.post("/api/grok/accounts")
 async def api_create_account(body: GrokAccountIn):
-    acc = create_account(
-        body.name,
-        proxy=body.proxy,
-        timezone_id=body.timezone_id,
-        locale=body.locale,
-        note=body.note,
-    )
+    try:
+        acc = create_account(
+            body.name,
+            provider=body.provider,
+            proxy=body.proxy,
+            entry_url=body.entry_url,
+            linked_account_id=body.linked_account_id,
+            timezone_id=body.timezone_id,
+            locale=body.locale,
+            note=body.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     return {"account": acc}
 
 
 @router.put("/api/grok/accounts/{account_id}")
 async def api_update_account(account_id: int, body: GrokAccountUpdate):
-    acc = update_account(
-        account_id,
-        name=body.name,
-        proxy=body.proxy,
-        timezone_id=body.timezone_id,
-        locale=body.locale,
-        note=body.note,
-    )
+    try:
+        acc = update_account(
+            account_id,
+            name=body.name,
+            proxy=body.proxy,
+            entry_url=body.entry_url,
+            linked_account_id=body.linked_account_id,
+            timezone_id=body.timezone_id,
+            locale=body.locale,
+            note=body.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     if acc is None:
-        raise HTTPException(404, "Grok 账号不存在")
+        raise HTTPException(404, "账号不存在")
+    if body.proxy is not None or body.linked_account_id is not None:
+        await grok_worker.close_account_browser(account_id)
     return {"account": acc}
 
 
@@ -204,6 +239,28 @@ async def api_verify_login(account_id: int, close_after: bool = Query(default=Fa
         raise HTTPException(404, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from None
+
+
+@router.post("/api/grok/accounts/{account_id}/inspect")
+async def api_inspect_account_page(
+    account_id: int,
+    url: str = Query(default=""),
+    click_aria: str = Query(default=""),
+    click_text: str = Query(default=""),
+    click_selector: str = Query(default=""),
+    wait_s: float = Query(default=5.0),
+):
+    try:
+        return await grok_worker.inspect_account_page(
+            account_id,
+            url=url,
+            click_aria=click_aria,
+            click_text=click_text,
+            click_selector=click_selector,
+            wait_s=wait_s,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
 
 
 @router.post("/api/grok/accounts/{account_id}/close-browser")
@@ -251,13 +308,24 @@ async def api_upload_reference_image(file: UploadFile = File(...)):
 
 @router.get("/api/grok/jobs")
 async def api_list_jobs(
+    provider: str = Query(default=""),
     account_id: int | None = Query(default=None),
     status: str = Query(default=""),
     batch_id: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=500),
 ):
+    try:
+        jobs = list_jobs(
+            provider=provider,
+            account_id=account_id,
+            status=status,
+            batch_id=batch_id,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     return {
-        "jobs": list_jobs(account_id=account_id, status=status, batch_id=batch_id, limit=limit),
+        "jobs": jobs,
         "worker": grok_worker.status_summary(),
     }
 
@@ -266,7 +334,7 @@ async def api_list_jobs(
 async def api_get_job(job_id: int):
     job = get_job(job_id)
     if job is None:
-        raise HTTPException(404, "Grok 视频任务不存在")
+        raise HTTPException(404, "视频生成任务不存在")
     return {"job": job}
 
 
@@ -275,6 +343,7 @@ async def api_create_job(body: GrokJobIn):
     try:
         job = create_job(
             body.account_id,
+            provider=body.provider,
             mode=body.mode,
             prompt=body.prompt,
             image_path=body.image_path,
@@ -297,6 +366,7 @@ async def api_create_batch(body: GrokBatchIn):
             body.account_id,
             [item.model_dump() for item in body.items],
             defaults={
+                "provider": body.provider,
                 "mode": body.mode,
                 "aspect_ratio": body.aspect_ratio,
                 "duration_seconds": body.duration_seconds,
@@ -383,7 +453,7 @@ async def api_job_ref_image(job_id: int):
 
 @router.get("/api/grok/publish-accounts")
 async def api_publish_accounts():
-    """列出 CreatorHub 中可用于发布视频的已配置平台账号。"""
+    """列出 CreatorHub 中可用于发布视频或复用浏览器 Profile 的已配置平台账号。"""
     with get_session() as s:
         rows = s.exec(select(DouyinAccount).order_by(DouyinAccount.id.asc())).all()
         items = []
@@ -399,6 +469,7 @@ async def api_publish_accounts():
                 "nickname": acc.nickname or f"{pf}#{acc.id}",
                 "status": acc.status,
                 "account_role": role,
+                "profile_dir": acc.profile_dir or "",
                 "ready": has_auth,
             })
     return {"accounts": items}

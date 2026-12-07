@@ -21,7 +21,31 @@ from typing import Any
 
 import httpx
 
-DEFAULT_BASE = os.environ.get("CREATORHUB_URL", "http://127.0.0.1:8000").rstrip("/")
+def _default_base_url() -> str:
+    env_url = os.environ.get("CREATORHUB_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    cfg_path = Path("config.yaml")
+    if cfg_path.is_file():
+        try:
+            in_server = False
+            for line in cfg_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if not line.startswith((" ", "\t")):
+                    in_server = stripped.startswith("server:")
+                    continue
+                if in_server and stripped.startswith("port:"):
+                    val = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"")
+                    if val.isdigit():
+                        return f"http://127.0.0.1:{val}"
+        except Exception:
+            pass
+    return "http://127.0.0.1:8000"
+
+
+DEFAULT_BASE = _default_base_url()
 
 
 def _client(base: str) -> httpx.Client:
@@ -67,19 +91,24 @@ def _wait_jobs(client: httpx.Client, job_ids: list[int], poll_interval: float = 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="grok-cli", description="CreatorHub Grok 视频生成 CLI")
+    parser = argparse.ArgumentParser(prog="ai-video-cli", description="CreatorHub AI 视频生成 CLI（支持 Grok / Muse）")
     parser.add_argument("--base", default=DEFAULT_BASE, help=f"CreatorHub 服务地址（默认 {DEFAULT_BASE}）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="查看 Grok 队列与账号状态")
+    st_p = sub.add_parser("status", help="查看 AI 视频队列与账号状态")
+    st_p.add_argument("--provider", default="", choices=["", "grok", "muse"])
 
     # accounts
-    acc = sub.add_parser("accounts", help="管理 Grok 账号与浏览器登录")
+    acc = sub.add_parser("accounts", help="管理 Grok / Muse 账号与浏览器登录")
     acc_sub = acc.add_subparsers(dest="acc_cmd", required=True)
-    acc_sub.add_parser("list", help="列出 Grok 账号")
-    acc_add = acc_sub.add_parser("add", help="创建 Grok 账号")
+    acc_list = acc_sub.add_parser("list", help="列出账号")
+    acc_list.add_argument("--provider", default="", choices=["", "grok", "muse"])
+    acc_add = acc_sub.add_parser("add", help="创建账号")
+    acc_add.add_argument("--provider", default="grok", choices=["grok", "muse"], help="生成引擎：grok 或 muse")
     acc_add.add_argument("--name", required=True)
     acc_add.add_argument("--proxy", default="")
+    acc_add.add_argument("--entry-url", default="", help="可选自定义网页入口地址")
+    acc_add.add_argument("--linked-account-id", type=int, default=0, help="复用现有 CreatorHub 账号 ID 的浏览器 Profile")
     acc_add.add_argument("--timezone", default="America/Los_Angeles")
     acc_add.add_argument("--note", default="")
     for action, desc in (
@@ -91,28 +120,30 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("account_id", type=int)
 
     # generate
-    gen = sub.add_parser("generate", help="创建单条视频生成任务（支持文生视频 / 图生视频）")
+    gen = sub.add_parser("generate", help="创建单条视频生成任务（支持 Grok / Muse 文生视频与图生视频）")
     gen.add_argument("--account-id", type=int, required=True)
+    gen.add_argument("--provider", default="", choices=["", "grok", "muse"])
     gen.add_argument("--prompt", default="")
     gen.add_argument("--image", default="", help="本地参考图路径（传入后自动切为 image_to_video）")
     gen.add_argument("--mode", default="", choices=["", "text_to_video", "image_to_video"])
     gen.add_argument("--ratio", default="", help="画幅比例：16:9 / 9:16 / 1:1 / 2:3 / 3:2")
     gen.add_argument("--duration", type=int, default=0, help="时长秒数（0 表示默认）")
-    gen.add_argument("--resolution", default="", choices=["", "480p", "720p"])
-    gen.add_argument("--preset", default="", choices=["", "normal", "fun", "custom", "spicy"])
+    gen.add_argument("--resolution", default="", choices=["", "480p", "720p", "1080p"])
+    gen.add_argument("--preset", default="", choices=["", "normal", "cinematic", "fun", "custom", "spicy"])
     gen.add_argument("--timeout", type=int, default=300)
     gen.add_argument("--wait", action="store_true", help="阻塞等待任务完成")
 
     # batch
     bat = sub.add_parser("batch", help="批量提交多条视频生成任务")
     bat.add_argument("--account-id", type=int, required=True)
+    bat.add_argument("--provider", default="", choices=["", "grok", "muse"])
     bat.add_argument("--prompts-file", default="", help="每行一条提示词的文本文件")
     bat.add_argument("--prompt", default="", help="图生视频统一提示词")
     bat.add_argument("--images", nargs="*", default=[], help="多张参考图路径（每张图生成一条任务）")
     bat.add_argument("--ratio", default="")
     bat.add_argument("--duration", type=int, default=0)
-    bat.add_argument("--resolution", default="")
-    bat.add_argument("--preset", default="")
+    bat.add_argument("--resolution", default="", choices=["", "480p", "720p", "1080p"])
+    bat.add_argument("--preset", default="", choices=["", "normal", "cinematic", "fun", "custom", "spicy"])
     bat.add_argument("--timeout", type=int, default=300)
     bat.add_argument("--wait", action="store_true")
 
@@ -120,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     jobs = sub.add_parser("jobs", help="查询/控制视频生成任务")
     jobs_sub = jobs.add_subparsers(dest="job_cmd", required=True)
     jl = jobs_sub.add_parser("list")
+    jl.add_argument("--provider", default="", choices=["", "grok", "muse"])
     jl.add_argument("--status", default="")
     jl.add_argument("--limit", type=int, default=50)
     for action in ("get", "cancel", "retry"):
@@ -142,18 +174,23 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     with _client(args.base) as client:
         if args.cmd == "status":
-            out = _req(client, "GET", "/api/grok/status")
+            q = f"?provider={args.provider}" if args.provider else ""
+            out = _req(client, "GET", f"/api/grok/status{q}")
         elif args.cmd == "accounts":
             if args.acc_cmd == "list":
-                out = _req(client, "GET", "/api/grok/accounts")
+                q = f"?provider={args.provider}" if args.provider else ""
+                out = _req(client, "GET", f"/api/grok/accounts{q}")
             elif args.acc_cmd == "add":
                 out = _req(
                     client,
                     "POST",
                     "/api/grok/accounts",
                     json={
+                        "provider": args.provider,
                         "name": args.name,
                         "proxy": args.proxy,
+                        "entry_url": args.entry_url,
+                        "linked_account_id": args.linked_account_id,
                         "timezone_id": args.timezone,
                         "note": args.note,
                     },
@@ -169,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                 "/api/grok/jobs",
                 json={
                     "account_id": args.account_id,
+                    "provider": args.provider,
                     "mode": mode,
                     "prompt": args.prompt,
                     "image_path": img_path,
@@ -207,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
                 "/api/grok/jobs/batch",
                 json={
                     "account_id": args.account_id,
+                    "provider": args.provider,
                     "mode": mode,
                     "aspect_ratio": args.ratio,
                     "duration_seconds": args.duration,
@@ -220,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                 out["jobs"] = _wait_jobs(client, [int(j["id"]) for j in out["jobs"]])
         elif args.cmd == "jobs":
             if args.job_cmd == "list":
-                out = _req(client, "GET", f"/api/grok/jobs?status={args.status}&limit={args.limit}")
+                out = _req(client, "GET", f"/api/grok/jobs?provider={args.provider}&status={args.status}&limit={args.limit}")
             elif args.job_cmd == "get":
                 out = _req(client, "GET", f"/api/grok/jobs/{args.job_id}")
             else:
