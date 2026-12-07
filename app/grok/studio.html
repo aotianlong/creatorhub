@@ -762,7 +762,7 @@
           j.resolution,
           j.video_preset,
           j.video_duration ? `实测 ${j.video_duration.toFixed(1)}s` : "",
-          j.video_width && j.video_height ? `${j.video_width}×${j.video_height}` : "",
+          j.video_width && j.video_height ? `${j.video_width}×${j.video_height} (${j.video_width > j.video_height ? "横屏" : j.video_height > j.video_width ? "竖屏" : "方形"})` : "",
           fmtSize(j.file_size),
         ].filter(Boolean);
         const mediaHtml = j.output_exists

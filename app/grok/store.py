@@ -54,6 +54,46 @@ def normalize_provider(value: str | None, *, default: str = "grok") -> str:
     return p
 
 
+_ASPECT_RATIO_ALIASES: dict[str, str] = {
+    "": "",
+    "auto": "",
+    "default": "",
+    "16:9": "16:9",
+    "16x9": "16:9",
+    "横屏": "16:9",
+    "宽屏": "16:9",
+    "landscape": "16:9",
+    "wide": "16:9",
+    "widescreen": "16:9",
+    "horizontal": "16:9",
+    "9:16": "9:16",
+    "9x16": "9:16",
+    "竖屏": "9:16",
+    "portrait": "9:16",
+    "vertical": "9:16",
+    "shorts": "9:16",
+    "1:1": "1:1",
+    "1x1": "1:1",
+    "方屏": "1:1",
+    "方形": "1:1",
+    "square": "1:1",
+    "3:2": "3:2",
+    "3x2": "3:2",
+    "2:3": "2:3",
+    "2x3": "2:3",
+}
+
+
+def normalize_aspect_ratio(value: str | None) -> str:
+    raw = str(value or "").strip()
+    key = raw.lower().replace("：", ":").replace(" ", "")
+    if key in _ASPECT_RATIO_ALIASES:
+        return _ASPECT_RATIO_ALIASES[key]
+    if raw in VALID_ASPECT_RATIOS:
+        return raw
+    raise ValueError(f"不支持的画幅比例: {value}（支持 16:9/横屏、9:16/竖屏、1:1/方形、3:2、2:3）")
+
+
 def grok_data_dir() -> Path:
     raw = os.environ.get("CREATORHUB_GROK_DATA_DIR", "").strip()
     base = Path(raw) if raw else Path("./data/grok")
@@ -533,9 +573,7 @@ def create_job(
             raise ValueError(f"参考图不存在: {clean_image}")
         clean_image = str(Path(clean_image).resolve())
 
-    norm_ratio = str(aspect_ratio or "").strip()
-    if norm_ratio not in VALID_ASPECT_RATIOS:
-        raise ValueError(f"不支持的画幅比例: {aspect_ratio}")
+    norm_ratio = normalize_aspect_ratio(aspect_ratio)
     norm_res = str(resolution or "").strip().lower()
     if norm_res not in VALID_RESOLUTIONS:
         raise ValueError(f"不支持的分辨率: {resolution}")

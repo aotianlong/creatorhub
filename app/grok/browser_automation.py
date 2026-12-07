@@ -139,6 +139,8 @@ _MODERATION_OR_LIMIT_KEYWORDS = (
 )
 _MP4_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+\.(?:mp4|webm)(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
 
+_GROK_ASSET_MP4_RE = re.compile(r"(?:https?://assets\.grok\.com/)?(users/[0-9a-f-]+/generated/[0-9a-f-]+/[^\s\x22\x27<>\\]+\.(?:mp4|webm))", re.IGNORECASE)
+
 
 @dataclass
 class GrokGenerationResult:
@@ -422,6 +424,18 @@ async def check_grok_login_status(
                 pass
 
 
+def _extract_mp4_urls_from_text(text: str, found: list[str]) -> None:
+    if not text:
+        return
+    for m in _MP4_URL_RE.findall(text):
+        if m not in found:
+            found.append(m)
+    for rel in _GROK_ASSET_MP4_RE.findall(text):
+        full = f"https://assets.grok.com/{rel.lstrip('/')}"
+        if full not in found:
+            found.append(full)
+
+
 def _extract_mp4_urls_from_obj(obj: Any, found: list[str]) -> None:
     if isinstance(obj, str):
         for m in _MP4_URL_RE.findall(obj):
@@ -450,6 +464,12 @@ async def _collect_dom_video_urls(page) -> list[str]:
                         if (u && typeof u === 'string' && !out.includes(u)) {
                             out.push(u);
                         }
+                    }
+                }
+                for (const a of document.querySelectorAll('a[href*=".mp4"], a[href*=".webm"]')) {
+                    const u = a.href;
+                    if (u && typeof u === 'string' && !out.includes(u)) {
+                        out.push(u);
                     }
                 }
                 return out;
@@ -499,6 +519,96 @@ async def _try_select_video_mode(page) -> bool:
     return False
 
 
+def _orientation_kind(aspect_ratio: str) -> str:
+    ar = str(aspect_ratio or "").strip().lower()
+    if ar in ("16:9", "3:2", "横屏", "宽屏", "landscape", "widescreen", "horizontal"):
+        return "landscape"
+    if ar in ("9:16", "2:3", "竖屏", "portrait", "vertical", "shorts"):
+        return "portrait"
+    if ar in ("1:1", "方屏", "方形", "square"):
+        return "square"
+    return ""
+
+
+def _aspect_ratio_aliases(aspect_ratio: str) -> tuple[str, ...]:
+    ar = str(aspect_ratio or "").strip()
+    kind = _orientation_kind(ar)
+    if ar == "16:9" or kind == "landscape":
+        return (ar or "16:9", "16:9", "16:9 (Landscape)", "Landscape", "Widescreen", "Horizontal", "横屏")
+    if ar == "9:16" or kind == "portrait":
+        return (ar or "9:16", "9:16", "9:16 (Portrait)", "Portrait", "Vertical", "竖屏")
+    if ar == "1:1" or kind == "square":
+        return ("1:1", "1:1 (Square)", "Square", "方形")
+    return (ar,) if ar else ()
+
+
+def _inject_aspect_ratio_prompt(prompt: str, aspect_ratio: str, *, strict: bool = False) -> str:
+    clean = str(prompt or "").strip()
+    kind = _orientation_kind(aspect_ratio)
+    if not kind or not clean:
+        return clean
+    low = clean.lower()
+    has_video = ("video" in low) or ("视频" in low)
+    if kind == "landscape":
+        ar = aspect_ratio or "16:9"
+        if strict:
+            return (
+                f"Generate a STRICTLY {ar} HORIZONTAL WIDESCREEN LANDSCAPE VIDEO "
+                f"(width > height, never vertical 9:16, animated video not a static photo): {clean}"
+            )
+        has_orient = any(k in low for k in ("16:9", "landscape", "widescreen", "horizontal", "横屏", "宽屏"))
+        if has_orient and has_video:
+            return clean
+        if has_video:
+            return f"{clean}, {ar} horizontal widescreen landscape video, width greater than height"
+        return f"Create a {ar} horizontal widescreen landscape video: {clean}, smooth natural motion"
+    if kind == "portrait":
+        ar = aspect_ratio or "9:16"
+        if strict:
+            return (
+                f"Generate a STRICTLY {ar} VERTICAL PORTRAIT VIDEO "
+                f"(height > width, never horizontal 16:9, animated video not a static photo): {clean}"
+            )
+        has_orient = any(k in low for k in ("9:16", "portrait", "vertical", "竖屏"))
+        if has_orient and has_video:
+            return clean
+        if has_video:
+            return f"{clean}, {ar} vertical portrait video, height greater than width"
+        return f"Create a {ar} vertical portrait video: {clean}, smooth natural motion"
+    if kind == "square":
+        if strict:
+            return (
+                f"Generate a STRICTLY 1:1 SQUARE VIDEO "
+                f"(width equals height, animated video not a static photo): {clean}"
+            )
+        has_orient = any(k in low for k in ("1:1", "square", "方形"))
+        if has_orient and has_video:
+            return clean
+        if has_video:
+            return f"{clean}, 1:1 square video"
+        return f"Create a 1:1 square video: {clean}, smooth natural motion"
+    return clean
+
+
+def _verify_video_orientation(width: int, height: int, aspect_ratio: str) -> tuple[bool, str]:
+    kind = _orientation_kind(aspect_ratio)
+    if not kind:
+        return True, ""
+    if width <= 0 or height <= 0:
+        return False, f"无法探测生成视频尺寸 ({width}×{height})"
+    ratio = width / float(height)
+    if kind == "landscape":
+        ok = width > height and ratio >= 1.15
+        return ok, f"期望横屏({aspect_ratio})，实际为 {width}×{height}"
+    if kind == "portrait":
+        ok = height > width and (1.0 / ratio) >= 1.15
+        return ok, f"期望竖屏({aspect_ratio})，实际为 {width}×{height}"
+    if kind == "square":
+        ok = 0.85 <= ratio <= 1.15
+        return ok, f"期望方形(1:1)，实际为 {width}×{height}"
+    return True, ""
+
+
 async def _try_apply_options(
     page,
     *,
@@ -506,27 +616,28 @@ async def _try_apply_options(
     duration_seconds: int = 0,
     resolution: str = "",
     video_preset: str = "",
-) -> None:
-    """尽力设置画幅/时长/分辨率/预设（找不到对应控件时不阻塞主流程）。"""
-    wanted_tokens: list[str] = []
-    if aspect_ratio:
-        wanted_tokens.append(aspect_ratio)
-    if duration_seconds > 0:
-        wanted_tokens.append(f"{duration_seconds}s")
-    if resolution:
-        wanted_tokens.append(resolution)
-    if video_preset:
-        wanted_tokens.append(video_preset.capitalize())
-    if not wanted_tokens:
-        return
-
+) -> bool:
+    """尽力设置画幅/时长/分辨率/预设，返回是否成功点击到画幅控件。"""
     async def _click_token(tok: str) -> bool:
-        for sel in (
-            f'button:text-is("{tok}")',
+        scoped_selectors = (
+            f'main button:text-is("{tok}")',
+            f'[role="menu"] button:text-is("{tok}")',
+            f'[role="listbox"] button:text-is("{tok}")',
+            f'[role="dialog"] button:text-is("{tok}")',
+            f'[role="radiogroup"] button:text-is("{tok}")',
             f'[role="menuitem"]:has-text("{tok}")',
             f'[role="option"]:has-text("{tok}")',
-            f'button:has-text("{tok}")',
-        ):
+            f'[role="radio"]:has-text("{tok}")',
+            f'main button[aria-label*="{tok}" i]',
+            f'[role="menu"] button[aria-label*="{tok}" i]',
+            f'[role="dialog"] button[aria-label*="{tok}" i]',
+            f'main [data-aspect-ratio="{tok}"]',
+            f'[role="dialog"] [data-aspect-ratio="{tok}"]',
+            f'[role="menu"] button:has-text("{tok}")',
+            f'[role="dialog"] button:has-text("{tok}")',
+            f'main button:has-text("{tok}")',
+        )
+        for sel in scoped_selectors:
             try:
                 loc = page.locator(sel).first
                 if await loc.count() and await loc.is_visible():
@@ -537,21 +648,42 @@ async def _try_apply_options(
                 continue
         return False
 
-    remaining: list[str] = []
-    for tok in wanted_tokens:
-        if not await _click_token(tok):
-            remaining.append(tok)
+    async def _click_any_alias(aliases: tuple[str, ...]) -> bool:
+        for tok in aliases:
+            if tok and await _click_token(tok):
+                return True
+        return False
 
-    if remaining:
+    aspect_aliases = _aspect_ratio_aliases(aspect_ratio)
+    aspect_applied = False
+    other_tokens: list[str] = []
+    if duration_seconds > 0:
+        other_tokens.append(f"{duration_seconds}s")
+    if resolution:
+        other_tokens.append(resolution)
+    if video_preset:
+        other_tokens.append(video_preset.capitalize())
+
+    if aspect_aliases:
+        aspect_applied = await _click_any_alias(aspect_aliases)
+
+    remaining_other = [tok for tok in other_tokens if not await _click_token(tok)]
+
+    if (aspect_aliases and not aspect_applied) or remaining_other:
         if await human_click_first(page, load_selectors("settings_trigger"), timeout=2000):
             await human_wait(page, 500)
-            for tok in remaining:
+            if aspect_aliases and not aspect_applied:
+                aspect_applied = await _click_any_alias(aspect_aliases)
+            for tok in remaining_other:
                 await _click_token(tok)
             try:
-                await page.keyboard.press("Escape")
-                await human_wait(page, 250)
+                open_pop = page.locator('[role="menu"]:visible, [role="listbox"]:visible, [role="dialog"]:visible')
+                if await open_pop.count():
+                    await page.keyboard.press("Escape")
+                    await human_wait(page, 250)
             except Exception:
                 pass
+    return aspect_applied
 
 
 async def _upload_reference_image(page, image_path: str) -> bool:
@@ -779,7 +911,134 @@ def _probe_and_thumbnail(video_path: Path, thumb_path: Path) -> tuple[float, int
     return duration, width, height, saved_thumb
 
 
-async def generate_grok_video(
+async def _try_trigger_video_from_generated_image(
+    page, existing_image_srcs: set[str]
+) -> bool:
+    """When Grok outputs a still image with overlay action buttons, hover it and click its video/animate button."""
+    if await human_click_first(page, load_selectors("make_video_from_image"), timeout=1000):
+        return True
+
+    # Inspect explicit image-action selectors across main first
+    for sel in (
+        'main button[aria-label*="video" i]',
+        'main button[title*="video" i]',
+        'main button[aria-label*="animate" i]',
+        'main button[title*="animate" i]',
+        'main button:has-text("Make video")',
+        'main button:has-text("Animate")',
+        'main button:has-text("生成视频")',
+        'main button:has-text("制作视频")',
+    ):
+        try:
+            loc = page.locator(sel)
+            cnt = await loc.count()
+            if cnt <= 0:
+                continue
+            cand = loc.nth(cnt - 1)
+            if await cand.is_visible():
+                await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=1800)
+                await human_wait(page, 600)
+                return True
+        except Exception:
+            continue
+
+    # Find newly rendered large image inside main, hover it, and check overlay buttons
+    try:
+        imgs = page.locator("main img")
+        img_count = await imgs.count()
+        target_img = None
+        target_box = None
+        for idx in range(img_count - 1, -1, -1):
+            cand = imgs.nth(idx)
+            try:
+                if not await cand.is_visible():
+                    continue
+                src_val = str(await cand.evaluate("el => el.currentSrc || el.src || ''") or "")
+                if not src_val or src_val in existing_image_srcs or src_val.startswith("data:image/svg"):
+                    continue
+                box = await cand.bounding_box()
+                if not box or box.get("width", 0) < 280 or box.get("height", 0) < 160:
+                    continue
+                target_img = cand
+                target_box = box
+                break
+            except Exception:
+                continue
+
+        if target_img is None or target_box is None:
+            return False
+
+        try:
+            await target_img.scroll_into_view_if_needed(timeout=1500)
+            await target_img.hover(timeout=1500)
+            await human_wait(page, 450)
+        except Exception:
+            pass
+
+        # 1) Try labeled video/animate button inside image ancestor container
+        container = target_img.locator('xpath=ancestor::*[self::div or self::figure or self::section][.//button][1]')
+        if await container.count():
+            for sel in (
+                'button[aria-label*="video" i]',
+                'button[title*="video" i]',
+                'button[aria-label*="animate" i]',
+                'button[title*="animate" i]',
+                'button:has-text("Video")',
+                'button:has-text("Animate")',
+                'button:has-text("视频")',
+            ):
+                try:
+                    btn = container.locator(sel).first
+                    if await btn.count() and await btn.is_visible():
+                        await DEFAULT_HUMAN_ENGINE.click_locator(btn, page=page, timeout=1800)
+                        await human_wait(page, 600)
+                        return True
+                except Exception:
+                    continue
+
+            # 2) Fallback: small icon button positioned in the bottom-right corner over the image (exclude download/save/copy/share)
+            btns = container.locator("button")
+            bcnt = min(await btns.count(), 12)
+            right_edge = target_box["x"] + target_box["width"]
+            bottom_edge = target_box["y"] + target_box["height"]
+            candidates: list[tuple[float, object]] = []
+            for bi in range(bcnt):
+                b = btns.nth(bi)
+                try:
+                    if not await b.is_visible():
+                        continue
+                    bbox = await b.bounding_box()
+                    if not bbox or bbox["width"] > 72 or bbox["height"] > 72:
+                        continue
+                    cx = bbox["x"] + bbox["width"] / 2.0
+                    cy = bbox["y"] + bbox["height"] / 2.0
+                    if not (
+                        target_box["x"] + target_box["width"] * 0.55 <= cx <= right_edge + 12
+                        and target_box["y"] + target_box["height"] * 0.55 <= cy <= bottom_edge + 12
+                    ):
+                        continue
+                    meta = " ".join([
+                        str(await b.get_attribute("aria-label") or ""),
+                        str(await b.get_attribute("title") or ""),
+                        str(await b.inner_text() or ""),
+                    ]).lower()
+                    if any(skip in meta for skip in ("download", "save", "copy", "share", "more", "menu", "下载", "保存", "复制", "分享")):
+                        continue
+                    candidates.append((bbox["x"], b))
+                except Exception:
+                    continue
+            if candidates:
+                # Leftmost bottom-right overlay icon button is the video-camera trigger (before download icon)
+                candidates.sort(key=lambda item: item[0])
+                await DEFAULT_HUMAN_ENGINE.click_locator(candidates[0][1], page=page, timeout=1800)
+                await human_wait(page, 600)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def _run_grok_video_attempt(
     mgr: BrowserManager,
     account: dict[str, Any],
     *,
@@ -792,10 +1051,11 @@ async def generate_grok_video(
     resolution: str = "",
     video_preset: str = "",
     timeout_seconds: int = 300,
+    strict_orientation: bool = False,
     on_stage: Callable[[str], object | Awaitable[object]] | None = None,
     cancel_event: asyncio.Event | None = None,
 ) -> GrokGenerationResult:
-    """在有头持久化浏览器中操作 grok.com/imagine 生成视频并自动下载 MP4 到本地。"""
+    """使用有头持久化浏览器执行单次 Grok 视频生成尝试。"""
     identity = build_grok_identity(account)
     await _notify_stage(on_stage, "正在打开 Grok 持久化浏览器…")
     ctx = await mgr.open_headed(identity, foreground=True)
@@ -823,12 +1083,12 @@ async def generate_grok_video(
                     if url not in captured_video_urls:
                         captured_video_urls.append(url)
                 return
-            if "json" in ctype and ("grok.com" in url or "x.ai" in url):
-                if any(k in url.lower() for k in ("imagine", "video", "media", "post", "asset", "generate")):
+            if any(t in ctype for t in ("json", "text/event-stream", "text/plain", "ndjson")) and ("grok.com" in url or "x.ai" in url):
+                if any(k in url.lower() for k in ("imagine", "video", "media", "post", "asset", "generate", "conversation", "chat", "responses", "files", "attachment")):
                     try:
-                        payload = await response.json()
+                        body_txt = await response.text()
                         found: list[str] = []
-                        _extract_mp4_urls_from_obj(payload, found)
+                        _extract_mp4_urls_from_text(body_txt, found)
                         for u in found:
                             if u not in existing_video_urls and u not in captured_video_urls:
                                 captured_video_urls.append(u)
@@ -899,9 +1159,18 @@ async def generate_grok_video(
                 account_status="logged_in",
             )
 
-        # 记录提交前页面上已有的历史视频 URL，避免误下载旧作品
+        # 记录提交前页面上已有的历史视频 URL 与大图 URL，避免误匹配旧作品
         for u in await _collect_dom_video_urls(page):
             existing_video_urls.add(u)
+        existing_image_srcs: set[str] = set()
+        try:
+            imgs_before = await page.evaluate(
+                """() => Array.from(document.querySelectorAll('main img')).map(i => i.currentSrc || i.src || '').filter(Boolean)"""
+            )
+            for s in (imgs_before or []):
+                existing_image_srcs.add(str(s))
+        except Exception:
+            pass
 
         await _notify_stage(on_stage, "正在切换到视频模式并配置参数…")
         await _try_select_video_mode(page)
@@ -912,6 +1181,8 @@ async def generate_grok_video(
             resolution=resolution,
             video_preset=video_preset,
         )
+        # Re-confirm Video skill remains active after closing/interacting with options popovers
+        await _try_select_video_mode(page)
 
         if image_path:
             await _notify_stage(on_stage, "正在上传参考图到 Grok Imagine…")
@@ -924,10 +1195,13 @@ async def generate_grok_video(
                     account_status="logged_in",
                 )
 
+        effective_prompt = _inject_aspect_ratio_prompt(
+            prompt, aspect_ratio, strict=strict_orientation
+        )
         # 提交前开启网络监听
         listening_active["enabled"] = True
         await _notify_stage(on_stage, "正在填写提示词并提交视频生成…")
-        if not await _fill_prompt_and_submit(page, prompt):
+        if not await _fill_prompt_and_submit(page, effective_prompt):
             snap = await _dump_debug(page, f"submit_{job_id}")
             return GrokGenerationResult(
                 ok=False,
@@ -939,6 +1213,8 @@ async def generate_grok_video(
         await _notify_stage(on_stage, "已提交生成请求，正在等待 Grok 渲染视频…")
         deadline = asyncio.get_running_loop().time() + max(60, int(timeout_seconds or 300))
         clicked_make_video_after_img = False
+        clicked_mp4_card = False
+        direct_downloaded_path: Path | None = None
         chosen_video_url = ""
         poll_round = 0
 
@@ -973,11 +1249,50 @@ async def generate_grok_video(
             if chosen_video_url:
                 break
 
-            # 3. 检查是否落在了图片预览阶段，需要再点一次「Make video / Animate」
+            # 3. 检查是否落在了图片预览阶段，需要再点一次「Make video / Animate」或悬停点击图生视频图标
             if not clicked_make_video_after_img and poll_round >= 3:
-                if await human_click_first(page, load_selectors("make_video_from_image"), timeout=1000):
+                if await _try_trigger_video_from_generated_image(page, existing_image_srcs):
                     clicked_make_video_after_img = True
-                    await _notify_stage(on_stage, "已点击「Make video」触发图生视频渲染…")
+                    await _notify_stage(on_stage, "已触发图片转视频（Make video / Animate）渲染…")
+
+            # 3b. 兜底：若页面上出现了 .mp4 附件卡片（例如 4p9D3.mp4），点击触发预览或下载
+            if not clicked_mp4_card and poll_round >= 2 and not chosen_video_url:
+                for mp4_sel in (
+                    'main button:has-text(".mp4")',
+                    'main a:has-text(".mp4")',
+                    'main [role="button"]:has-text(".mp4")',
+                    'main div:has-text(".mp4")',
+                ):
+                    try:
+                        loc = page.locator(mp4_sel)
+                        cnt = await loc.count()
+                        if cnt <= 0:
+                            continue
+                        cand = loc.nth(cnt - 1)
+                        if not await cand.is_visible():
+                            continue
+                        txt_c = str(await cand.inner_text() or "").strip()
+                        if len(txt_c) > 120 or ".mp4" not in txt_c.lower():
+                            continue
+                        clicked_mp4_card = True
+                        await _notify_stage(on_stage, "检测到 MP4 附件卡片，尝试点击打开/下载…")
+                        tmp_card_dl = (grok_media_dir() / f"job_{job_id}" / f"card_{job_id}.mp4").resolve()
+                        tmp_card_dl.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            async with page.expect_download(timeout=8000) as dl_info:
+                                await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=3000)
+                            dl = await dl_info.value
+                            await dl.save_as(str(tmp_card_dl))
+                            if tmp_card_dl.is_file() and tmp_card_dl.stat().st_size > 10_000:
+                                direct_downloaded_path = tmp_card_dl
+                                chosen_video_url = "card_download://mp4"
+                        except Exception:
+                            await human_wait(page, 1500)
+                        break
+                    except Exception:
+                        continue
+            if chosen_video_url:
+                break
 
             # 4. 检查风控/限额/审核提示
             body_l = await _body_text_lower(page)
@@ -1017,7 +1332,12 @@ async def generate_grok_video(
         dest_mp4 = (job_dir / f"grok_{job_id}_{stamp}.mp4").resolve()
         thumb_jpg = (job_dir / f"grok_{job_id}_{stamp}.jpg").resolve()
 
-        dl_ok, dl_method = await _download_video_to_file(page, ctx, chosen_video_url, dest_mp4)
+        if direct_downloaded_path is not None and direct_downloaded_path.is_file():
+            dest_mp4.parent.mkdir(parents=True, exist_ok=True)
+            direct_downloaded_path.replace(dest_mp4)
+            dl_ok, dl_method = True, "mp4_card_click"
+        else:
+            dl_ok, dl_method = await _download_video_to_file(page, ctx, chosen_video_url, dest_mp4)
         if not dl_ok or not dest_mp4.is_file():
             snap = await _dump_debug(page, f"download_{job_id}")
             return GrokGenerationResult(
@@ -1062,3 +1382,100 @@ async def generate_grok_video(
             await page.close()
         except Exception:
             pass
+
+
+
+async def generate_grok_video(
+    mgr: BrowserManager,
+    account: dict[str, Any],
+    *,
+    job_id: int,
+    mode: str = "text_to_video",
+    prompt: str = "",
+    image_path: str = "",
+    aspect_ratio: str = "",
+    duration_seconds: int = 0,
+    resolution: str = "",
+    video_preset: str = "",
+    timeout_seconds: int = 300,
+    on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> GrokGenerationResult:
+    """执行 Grok 视频生成，并按目标横/竖屏做尺寸校验与最多 1 次强化画幅重试。"""
+    result = await _run_grok_video_attempt(
+        mgr,
+        account,
+        job_id=job_id,
+        mode=mode,
+        prompt=prompt,
+        image_path=image_path,
+        aspect_ratio=aspect_ratio,
+        duration_seconds=duration_seconds,
+        resolution=resolution,
+        video_preset=video_preset,
+        timeout_seconds=timeout_seconds,
+        strict_orientation=False,
+        on_stage=on_stage,
+        cancel_event=cancel_event,
+    )
+    if not result.ok or not _orientation_kind(aspect_ratio):
+        return result
+
+    ok_orient, reason = _verify_video_orientation(
+        result.video_width, result.video_height, aspect_ratio
+    )
+    if ok_orient:
+        return result
+
+    # 清理错画幅产物并执行 1 次强化画幅自动重试
+    for bad in (result.output_path, result.thumb_path):
+        if bad:
+            try:
+                Path(bad).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        return GrokGenerationResult(ok=False, error="任务已取消", account_status="logged_in")
+
+    await _notify_stage(
+        on_stage,
+        f"画幅不符（{reason}），正在强化画幅指令自动重试（1/1）…",
+    )
+    retry_res = await _run_grok_video_attempt(
+        mgr,
+        account,
+        job_id=job_id,
+        mode=mode,
+        prompt=prompt,
+        image_path=image_path,
+        aspect_ratio=aspect_ratio,
+        duration_seconds=duration_seconds,
+        resolution=resolution,
+        video_preset=video_preset,
+        timeout_seconds=timeout_seconds,
+        strict_orientation=True,
+        on_stage=on_stage,
+        cancel_event=cancel_event,
+    )
+    if not retry_res.ok:
+        return retry_res
+
+    ok_retry, reason_retry = _verify_video_orientation(
+        retry_res.video_width, retry_res.video_height, aspect_ratio
+    )
+    if ok_retry:
+        return retry_res
+
+    for bad in (retry_res.output_path, retry_res.thumb_path):
+        if bad:
+            try:
+                Path(bad).unlink(missing_ok=True)
+            except Exception:
+                pass
+    return GrokGenerationResult(
+        ok=False,
+        source_video_url=retry_res.source_video_url,
+        error=f"画幅校验失败（重试后仍不符）：{reason_retry}",
+        account_status=retry_res.account_status or "logged_in",
+    )
