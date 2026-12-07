@@ -9,3 +9,5 @@ __all__ = [
     "resolve_ks_user_id", "resolve_ks_photo_id", "looks_like_photo",
     "MANAGE_URL", "publish_kuaishou",
 ]
+
+from .publish_patch import publish_kuaishou  # noqa: E402, F811
