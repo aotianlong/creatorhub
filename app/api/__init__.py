@@ -98,3 +98,5 @@ def register_routes(app: FastAPI) -> None:
     )
     from ..grok.plugin import install_grok_plugin
     install_grok_plugin(app)
+    from ..toutiao.plugin import install_toutiao_plugin
+    install_toutiao_plugin(app)

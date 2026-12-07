@@ -1,0 +1,1029 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>今日头条发布工作台（微头条 / 头条文章） · CreatorHub</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f1f3f6;
+      --border: #e2e6ee;
+      --text: #141821;
+      --muted: #5d6677;
+      --brand: #e53935;
+      --brand-hover: #c62828;
+      --brand-soft: rgba(229, 57, 53, .1);
+      --accent: #18181b;
+      --accent-fg: #ffffff;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --info: #2563eb;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 6px 20px rgba(15, 23, 42, .04);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0e13;
+        --surface: #141821;
+        --surface-2: #1c2230;
+        --border: #272f40;
+        --text: #eef1f7;
+        --muted: #98a2b3;
+        --brand: #f85a56;
+        --brand-hover: #ef4444;
+        --brand-soft: rgba(248, 90, 86, .16);
+        --accent: #eef1f7;
+        --accent-fg: #0c0e13;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #ef4444;
+        --info: #60a5fa;
+        --shadow: 0 2px 12px rgba(0, 0, 0, .35);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    a { color: inherit; text-decoration: none; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand-dot {
+      width: 28px; height: 28px; border-radius: 8px;
+      background: var(--brand); color: #fff;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 14px;
+    }
+    .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 500;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+    .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
+    .pill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+    .pill.brand { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 38%, var(--border)); background: var(--brand-soft); }
+    .pill.info { color: var(--info); border-color: color-mix(in srgb, var(--info) 35%, var(--border)); }
+
+    .layout {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 56px;
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; padding: 14px; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 14px; flex-wrap: wrap;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; font-weight: 700; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: 8px; font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      cursor: pointer; transition: .15s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-2); }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--brand-hover); }
+    .btn.dark { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+    .btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, var(--border)); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+
+    label.field { display: block; margin-bottom: 12px; }
+    label.field > span { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+    input[type="text"], input[type="number"], input[type="datetime-local"], select, textarea {
+      width: 100%; padding: 8px 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      font: inherit; outline: none; transition: border-color .15s;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--brand); }
+    textarea { resize: vertical; min-height: 150px; }
+
+    .tabs {
+      display: inline-flex; background: var(--surface-2); padding: 4px; border-radius: 10px;
+      border: 1px solid var(--border); gap: 4px;
+    }
+    .tab-btn {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 7px 16px; border-radius: 7px; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--surface); color: var(--brand); box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+
+    .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .row-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 720px) { .row, .row-3 { grid-template-columns: 1fr; } }
+
+    .acc-item {
+      border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px;
+      margin-bottom: 10px; background: var(--bg);
+    }
+    .acc-item.selected { border-color: var(--brand); background: var(--brand-soft); }
+    .acc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .acc-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .acc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+
+    .thumbs { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+    .thumb {
+      position: relative; width: 84px; height: 84px; border-radius: 8px;
+      overflow: hidden; border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .thumb-del {
+      position: absolute; top: 3px; right: 3px; width: 20px; height: 20px;
+      border-radius: 999px; border: 0; background: rgba(0,0,0,.68); color: #fff;
+      font-size: 12px; cursor: pointer; line-height: 20px; padding: 0;
+    }
+    .thumb-idx {
+      position: absolute; bottom: 3px; left: 4px; padding: 0 5px; border-radius: 4px;
+      background: rgba(0,0,0,.62); color: #fff; font-size: 10px;
+    }
+
+    .checks { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 10px 0; }
+    .checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
+
+    .preview-box {
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px;
+      background: var(--bg); margin-top: 10px; max-height: 360px; overflow: auto;
+    }
+    .preview-box h1, .preview-box h2, .preview-box h3 { margin: 12px 0 6px; }
+    .preview-box p { margin: 8px 0; }
+    .preview-box blockquote {
+      margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--brand);
+      background: var(--surface-2); color: var(--muted);
+    }
+    .preview-box pre {
+      background: var(--surface-2); padding: 10px; border-radius: 8px; overflow-x: auto;
+    }
+
+    .job-item {
+      border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+      margin-bottom: 10px; background: var(--bg);
+    }
+    .job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .job-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .job-body { margin: 8px 0; font-size: 13px; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+    .job-err { margin-top: 6px; padding: 7px 10px; border-radius: 7px; font-size: 12px; background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err); }
+    .job-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 60;
+      padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow);
+      opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { background: var(--err); color: #fff; }
+    .toast.ok { background: var(--ok); color: #fff; }
+
+    .modal-mask {
+      position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 50;
+      display: none; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-mask.open { display: flex; }
+    .modal-card {
+      width: min(760px, 100%); max-height: 85vh; overflow: auto;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 20px; box-shadow: var(--shadow);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <a class="btn sm" href="/">← 返回工作台</a>
+      <span class="brand-dot">头</span>
+      <h1>今日头条发布工作台</h1>
+      <span class="pill brand">微头条 · 头条文章</span>
+    </div>
+    <div class="header-actions">
+      <span class="pill" id="stat-acc">账号 0</span>
+      <span class="pill info" id="stat-queued">排队 0</span>
+      <span class="pill warn" id="stat-running">发布中 0</span>
+      <span class="pill ok" id="stat-done">已完成 0</span>
+      <span class="pill err hidden" id="stat-uncertain">待核对 0</span>
+      <button class="btn sm" onclick="openSelectorsModal()">选择器配置</button>
+      <button class="btn sm" onclick="refreshAll()">刷新</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左侧：头条号管理 -->
+    <section>
+      <div class="card">
+        <div class="card-head">
+          <h2>头条号账号</h2>
+          <button class="btn sm" onclick="toggleAddAccount()">+ 添加账号</button>
+        </div>
+
+        <form id="add-acc-form" class="hidden" onsubmit="submitAddAccount(event)" style="margin-bottom:14px; padding-bottom:14px; border-bottom:1px solid var(--border);">
+          <label class="field">
+            <span>备注名称 *</span>
+            <input type="text" id="acc-name" placeholder="例如：科技主号" required />
+          </label>
+          <label class="field">
+            <span>复用现有账号浏览器 Profile（可选）</span>
+            <select id="acc-linked">
+              <option value="0">独立新建头条专用 Profile（推荐）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>代理地址（可选，留空直连）</span>
+            <input type="text" id="acc-proxy" placeholder="http://user:pass@host:port 或 socks5://..." />
+          </label>
+          <label class="field">
+            <span>备注</span>
+            <input type="text" id="acc-note" placeholder="领域定位或运营备注" />
+          </label>
+          <div style="display:flex; gap:8px;">
+            <button class="btn primary sm" type="submit">创建账号</button>
+            <button class="btn sm" type="button" onclick="toggleAddAccount(false)">取消</button>
+          </div>
+        </form>
+
+        <div class="muted" style="margin-bottom:10px;">
+          勾选左侧账号作为右侧发布目标（支持多号错峰群发）。首次使用请先点击「打开登录窗口」扫码登录 <code>mp.toutiao.com</code>。
+        </div>
+        <div id="accounts-list"></div>
+      </div>
+    </section>
+
+    <!-- 右侧：发布编辑器 + 队列 -->
+    <section>
+      <div class="card">
+        <div class="card-head">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab-btn active" id="tab-weitoutiao" onclick="switchType('weitoutiao')">微头条</button>
+            <button type="button" class="tab-btn" id="tab-article" onclick="switchType('article')">头条文章</button>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="pill hidden" id="editing-badge">正在编辑草稿</span>
+            <button type="button" class="btn sm" onclick="resetComposer()">清空内容</button>
+          </div>
+        </div>
+
+        <form id="composer-form" onsubmit="submitPublish(event, false)">
+          <!-- 文章专属：标题 + 格式 -->
+          <div id="article-fields" class="hidden">
+            <label class="field">
+              <span>文章标题（2~30 字）<em id="title-counter" class="muted">0 / 30</em></span>
+              <input type="text" id="f-title" maxlength="40" placeholder="请输入吸引人的头条文章标题（2~30字）" oninput="updateCounters()" />
+            </label>
+            <div class="row" style="margin-bottom:6px;">
+              <label class="field">
+                <span>正文格式</span>
+                <select id="f-format" onchange="onFormatChange()">
+                  <option value="markdown">Markdown（自动转头条富文本）</option>
+                  <option value="plain">纯文本（按空行分段）</option>
+                  <option value="html">HTML 富文本源码</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>排版预览</span>
+                <button type="button" class="btn" style="width:100%;" onclick="togglePreview()">切换渲染预览</button>
+              </label>
+            </div>
+          </div>
+
+          <!-- 通用正文 -->
+          <label class="field">
+            <span id="content-label">微头条正文 <em id="body-counter" class="muted">0 字</em></span>
+            <textarea id="f-content" placeholder="分享新鲜事、观点或干货，支持换行与 #话题#…" oninput="updateCounters()"></textarea>
+          </label>
+
+          <div id="preview-box" class="preview-box hidden"></div>
+
+          <!-- 微头条专属：话题 -->
+          <div id="weitoutiao-fields">
+            <label class="field">
+              <span>话题标签（可选，逗号或空格分隔，自动拼接 #话题#）</span>
+              <input type="text" id="f-topics" placeholder="例如：科技资讯, AI工具, 效率提升" />
+            </label>
+          </div>
+
+          <!-- 配图上传（微头条多图 / 文章正文插图） -->
+          <div style="margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+              <span class="muted" id="images-label" style="font-weight:600;">微头条配图（可选，最多 18 张）</span>
+              <label class="btn sm" style="margin:0;">
+                + 上传图片
+                <input type="file" id="f-images-input" accept="image/*" multiple style="display:none" onchange="handleUploadImages(event, 'body')" />
+              </label>
+            </div>
+            <div id="body-images-thumbs" class="thumbs"></div>
+          </div>
+
+          <!-- 文章专属：封面 & 声明 -->
+          <div id="article-extra" class="hidden" style="padding:12px; border:1px solid var(--border); border-radius:10px; background:var(--bg); margin-bottom:14px;">
+            <div class="row">
+              <label class="field" style="margin-bottom:0;">
+                <span>文章封面模式</span>
+                <select id="f-cover-mode" onchange="updateCoverUi()">
+                  <option value="auto">自动选择封面</option>
+                  <option value="single">单图封面</option>
+                  <option value="triple">三图封面</option>
+                  <option value="none">无封面</option>
+                </select>
+              </label>
+              <div id="cover-upload-wrap">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+                  <span class="muted" style="font-weight:600;">自定义封面图（单图 1 张 / 三图 3 张）</span>
+                  <label class="btn sm" style="margin:0;">
+                    + 上传封面
+                    <input type="file" id="f-cover-input" accept="image/*" multiple style="display:none" onchange="handleUploadImages(event, 'cover')" />
+                  </label>
+                </div>
+                <div id="cover-images-thumbs" class="thumbs"></div>
+              </div>
+            </div>
+            <div class="checks">
+              <label><input type="checkbox" id="f-original" /> 声明原创（需头条号已开通原创权益）</label>
+              <label><input type="checkbox" id="f-exclusive" /> 勾选头条首发</label>
+            </div>
+          </div>
+
+          <!-- 发布方式、定时与多号错峰 -->
+          <div class="row-3">
+            <label class="field">
+              <span>发布目标动作</span>
+              <select id="f-action">
+                <option value="publish">正式发布</option>
+                <option value="draft">存入头条号草稿箱</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>定时发布（可选，留空立即）</span>
+              <input type="datetime-local" id="f-scheduled" />
+            </label>
+            <label class="field">
+              <span>多号错峰间隔（分钟）</span>
+              <input type="number" id="f-stagger" min="0" max="1440" value="0" />
+            </label>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:4px;">
+            <button type="submit" class="btn primary" id="btn-submit-main">发布微头条</button>
+            <button type="button" class="btn" onclick="submitPublish(event, true)">暂存本地草稿</button>
+            <span class="muted" id="selected-acc-hint">已选 0 个账号</span>
+          </div>
+        </form>
+      </div>
+
+      <!-- 发布任务队列 -->
+      <div class="card">
+        <div class="card-head">
+          <h2>发布任务队列</h2>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <select id="filter-type" style="width:auto;" onchange="loadJobs()">
+              <option value="">全部类型</option>
+              <option value="weitoutiao">微头条</option>
+              <option value="article">头条文章</option>
+            </select>
+            <select id="filter-status" style="width:auto;" onchange="loadJobs()">
+              <option value="">全部状态</option>
+              <option value="draft">本地草稿</option>
+              <option value="queued">排队中</option>
+              <option value="running">发布中</option>
+              <option value="done">已完成</option>
+              <option value="uncertain">待核对</option>
+              <option value="failed">失败</option>
+              <option value="canceled">已取消</option>
+            </select>
+          </div>
+        </div>
+        <div id="jobs-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 选择器热配置弹窗 -->
+  <div class="modal-mask" id="selectors-modal">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>头条号页面选择器热配置（selectors.json）</h2>
+        <button class="btn sm" onclick="closeSelectorsModal()">关闭</button>
+      </div>
+      <p class="muted" style="margin-top:0;">
+        若今日头条创作者后台前端改版导致某控件未定位，可在此直接覆盖对应键名的 CSS/Playwright 选择器数组，保存后立即生效（无需重启服务）。
+      </p>
+      <textarea id="selectors-json" style="min-height:320px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px;"></textarea>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+        <button class="btn" onclick="closeSelectorsModal()">取消</button>
+        <button class="btn primary" onclick="saveSelectors()">保存生效</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const STATE = {
+      contentType: "weitoutiao",
+      accounts: [],
+      selectedAccountIds: new Set(),
+      jobs: [],
+      bodyImages: [],   // [{ path, url, name }]
+      coverImages: [],  // [{ path, url, name }]
+      editingJobId: null,
+      previewOpen: false,
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function showToast(msg, type = "info") {
+      const el = $("toast");
+      el.textContent = msg;
+      el.className = "toast show" + (type === "err" ? " err" : type === "ok" ? " ok" : "");
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.remove("show"), 3200);
+    }
+
+    async function api(path, opts = {}) {
+      const headers = opts.body && !(opts.body instanceof FormData)
+        ? { "Content-Type": "application/json", ...(opts.headers || {}) }
+        : (opts.headers || {});
+      const res = await fetch(path, { credentials: "same-origin", ...opts, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `请求失败 (${res.status})`);
+      return data;
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const p = n => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    function switchType(type) {
+      STATE.contentType = type === "article" ? "article" : "weitoutiao";
+      const isArt = STATE.contentType === "article";
+      $("tab-weitoutiao").classList.toggle("active", !isArt);
+      $("tab-article").classList.toggle("active", isArt);
+      $("article-fields").classList.toggle("hidden", !isArt);
+      $("article-extra").classList.toggle("hidden", !isArt);
+      $("weitoutiao-fields").classList.toggle("hidden", isArt);
+      $("content-label").innerHTML = (isArt ? "文章正文" : "微头条正文") + ' <em id="body-counter" class="muted">0 字</em>';
+      $("f-content").placeholder = isArt
+        ? "支持 Markdown 语法（# 标题、**加粗**、> 引用、- 列表等），发布时自动转换为头条富文本…"
+        : "分享新鲜事、观点或干货，支持换行与 #话题#…";
+      $("images-label").textContent = isArt
+        ? "文章正文插图（可选，按顺序插入正文末尾）"
+        : "微头条配图（可选，最多 18 张）";
+      $("btn-submit-main").textContent = STATE.editingJobId
+        ? "保存并更新任务"
+        : (isArt ? "发布头条文章" : "发布微头条");
+      if (!isArt) {
+        STATE.previewOpen = false;
+        $("preview-box").classList.add("hidden");
+      }
+      updateCounters();
+    }
+
+    function updateCounters() {
+      const title = $("f-title").value.trim();
+      const body = $("f-content").value;
+      const tc = $("title-counter");
+      if (tc) {
+        tc.textContent = `${title.length} / 30`;
+        tc.style.color = (title.length > 30 || (title.length > 0 && title.length < 2)) ? "var(--err)" : "";
+      }
+      const bc = $("body-counter");
+      if (bc) bc.textContent = `${body.length} 字`;
+      if (STATE.previewOpen) renderPreview();
+    }
+
+    function updateCoverUi() {
+      const mode = $("f-cover-mode").value;
+      $("cover-upload-wrap").classList.toggle("hidden", mode === "none");
+    }
+
+    function onFormatChange() {
+      if (STATE.previewOpen) renderPreview();
+    }
+
+    async function togglePreview() {
+      STATE.previewOpen = !STATE.previewOpen;
+      $("preview-box").classList.toggle("hidden", !STATE.previewOpen);
+      if (STATE.previewOpen) await renderPreview();
+    }
+
+    async function renderPreview() {
+      const box = $("preview-box");
+      try {
+        const res = await api("/api/toutiao/preview", {
+          method: "POST",
+          body: JSON.stringify({
+            content_type: STATE.contentType,
+            title: $("f-title").value,
+            content: $("f-content").value,
+            content_format: $("f-format").value,
+            topics: $("f-topics").value,
+          }),
+        });
+        if (STATE.contentType === "article") {
+          const titleHtml = res.title ? `<h1 style="margin-top:0; font-size:20px;">${esc(res.title)}</h1>` : "";
+          box.innerHTML = titleHtml + (res.html || '<span class="muted">暂无正文内容</span>');
+        } else {
+          box.textContent = res.plain_text || "暂无正文内容";
+        }
+      } catch (e) {
+        box.textContent = "预览渲染失败: " + e.message;
+      }
+    }
+
+    function renderThumbs(kind) {
+      const list = kind === "cover" ? STATE.coverImages : STATE.bodyImages;
+      const box = $(kind === "cover" ? "cover-images-thumbs" : "body-images-thumbs");
+      if (!list.length) {
+        box.innerHTML = '<span class="muted">暂未上传图片</span>';
+        return;
+      }
+      box.innerHTML = list.map((img, i) => `
+        <div class="thumb" title="${esc(img.name || img.path)}">
+          ${img.url ? `<img src="${esc(img.url)}" alt="" />` : `<div style="padding:8px;font-size:11px;word-break:break-all;">${esc(img.name || "本地图片")}</div>`}
+          <span class="thumb-idx">${i + 1}</span>
+          <button type="button" class="thumb-del" onclick="removeThumb('${kind}', ${i})">×</button>
+        </div>
+      `).join("");
+    }
+
+    function removeThumb(kind, idx) {
+      const list = kind === "cover" ? STATE.coverImages : STATE.bodyImages;
+      list.splice(idx, 1);
+      renderThumbs(kind);
+    }
+
+    async function handleUploadImages(e, kind) {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      const fd = new FormData();
+      files.forEach(f => fd.append("files", f));
+      try {
+        const res = await api("/api/toutiao/upload", { method: "POST", body: fd });
+        const saved = Array.isArray(res.files) ? res.files : [];
+        if (kind === "cover") {
+          STATE.coverImages = [...STATE.coverImages, ...saved].slice(0, 3);
+        } else {
+          const max = STATE.contentType === "article" ? 30 : 18;
+          STATE.bodyImages = [...STATE.bodyImages, ...saved].slice(0, max);
+        }
+        renderThumbs(kind);
+        showToast(`已上传 ${saved.length} 张图片`, "ok");
+      } catch (err) {
+        showToast("图片上传失败: " + err.message, "err");
+      } finally {
+        e.target.value = "";
+      }
+    }
+
+    function toggleAddAccount(force) {
+      const form = $("add-acc-form");
+      const show = force === undefined ? form.classList.contains("hidden") : Boolean(force);
+      form.classList.toggle("hidden", !show);
+      if (show) loadLinkableProfiles();
+    }
+
+    async function loadLinkableProfiles() {
+      try {
+        const res = await api("/api/toutiao/linkable-profiles");
+        const sel = $("acc-linked");
+        const items = res.items || [];
+        sel.innerHTML = '<option value="0">独立新建头条专用 Profile（推荐）</option>' +
+          items.map(it => `<option value="${it.id}">复用 #${it.id} [${esc(it.platform)}] ${esc(it.alias || it.nickname || "未命名")}</option>`).join("");
+      } catch (_) {}
+    }
+
+    async function submitAddAccount(e) {
+      e.preventDefault();
+      try {
+        const res = await api("/api/toutiao/accounts", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("acc-name").value.trim(),
+            linked_account_id: Number($("acc-linked").value || 0),
+            proxy: $("acc-proxy").value.trim(),
+            note: $("acc-note").value.trim(),
+          }),
+        });
+        $("add-acc-form").reset();
+        toggleAddAccount(false);
+        if (res.account?.id) STATE.selectedAccountIds.add(res.account.id);
+        await refreshAll();
+        showToast("头条号账号已创建，请打开登录窗口完成登录", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    function toggleSelectAccount(id) {
+      if (STATE.selectedAccountIds.has(id)) STATE.selectedAccountIds.delete(id);
+      else STATE.selectedAccountIds.add(id);
+      renderAccounts();
+    }
+
+    function statusBadge(st) {
+      const map = {
+        logged_in: ["已登录", "ok"],
+        pending: ["未登录", "warn"],
+        expired: ["登录失效", "err"],
+        needs_verify: ["需安全验证", "warn"],
+      };
+      const [label, cls] = map[st] || [st || "未知", ""];
+      return `<span class="pill ${cls}">${esc(label)}</span>`;
+    }
+
+    function renderAccounts() {
+      const box = $("accounts-list");
+      if (!STATE.accounts.length) {
+        box.innerHTML = '<div class="muted" style="padding:14px 0;">暂无头条号账号，请先点击上方「+ 添加账号」。</div>';
+      } else {
+        // 默认选中第一个账号
+        if (!STATE.selectedAccountIds.size) STATE.selectedAccountIds.add(STATE.accounts[0].id);
+        box.innerHTML = STATE.accounts.map(a => {
+          const checked = STATE.selectedAccountIds.has(a.id);
+          return `
+            <div class="acc-item ${checked ? "selected" : ""}">
+              <div class="acc-top">
+                <label class="acc-title" style="cursor:pointer;">
+                  <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleSelectAccount(${a.id})" />
+                  <span>#${a.id} ${esc(a.name)}</span>
+                </label>
+                ${statusBadge(a.status)}
+              </div>
+              <div class="muted" style="margin-top:4px;">
+                ${a.nickname ? `头条昵称：<strong>${esc(a.nickname)}</strong>` : "尚未识别昵称"}
+                ${a.linked_account_label ? `<br>复用环境：${esc(a.linked_account_label)}` : ""}
+                ${a.last_login_at ? `<br>最近校验：${fmtTime(a.last_login_at)}` : ""}
+              </div>
+              <div class="acc-actions">
+                <button class="btn sm primary" onclick="openLogin(${a.id})">打开登录窗口</button>
+                <button class="btn sm" onclick="checkLogin(${a.id})">检测登录态</button>
+                <button class="btn sm" onclick="inspectPage(${a.id})">探测页面</button>
+                <button class="btn sm danger" onclick="removeAccount(${a.id})">删除</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+      $("selected-acc-hint").textContent = `已选 ${STATE.selectedAccountIds.size} 个账号`;
+    }
+
+    async function openLogin(id) {
+      try {
+        const res = await api(`/api/toutiao/accounts/${id}/login/open`, { method: "POST" });
+        showToast(res.message || "已打开登录窗口", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    async function checkLogin(id) {
+      showToast("正在检测头条号登录态…");
+      try {
+        const res = await api(`/api/toutiao/accounts/${id}/login/check?close_after=true`, { method: "POST" });
+        showToast(res.detail || (res.logged_in ? "已登录" : "未登录"), res.logged_in ? "ok" : "err");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    async function inspectPage(id) {
+      showToast(`正在探测${STATE.contentType === "article" ? "文章" : "微头条"}发布页…`);
+      try {
+        const res = await api(`/api/toutiao/accounts/${id}/inspect`, {
+          method: "POST",
+          body: JSON.stringify({ target: STATE.contentType, wait_s: 4.0 }),
+        });
+        showToast(`探测完成：${res.logged_in ? "已登录" : "未登录"} (${res.url})`, res.logged_in ? "ok" : "err");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    async function removeAccount(id) {
+      if (!confirm(`确定删除头条号 #${id} 及其队列任务吗？`)) return;
+      try {
+        await api(`/api/toutiao/accounts/${id}`, { method: "DELETE" });
+        STATE.selectedAccountIds.delete(id);
+        await refreshAll();
+        showToast("已删除账号", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    function resetComposer() {
+      STATE.editingJobId = null;
+      $("editing-badge").classList.add("hidden");
+      $("f-title").value = "";
+      $("f-content").value = "";
+      $("f-topics").value = "";
+      $("f-scheduled").value = "";
+      $("f-stagger").value = "0";
+      $("f-action").value = "publish";
+      $("f-cover-mode").value = "auto";
+      $("f-original").checked = false;
+      $("f-exclusive").checked = false;
+      STATE.bodyImages = [];
+      STATE.coverImages = [];
+      renderThumbs("body");
+      renderThumbs("cover");
+      updateCoverUi();
+      switchType(STATE.contentType);
+    }
+
+    function editDraftJob(jobId) {
+      const job = STATE.jobs.find(j => j.id === jobId);
+      if (!job) return;
+      STATE.editingJobId = job.id;
+      STATE.selectedAccountIds = new Set([job.account_id]);
+      renderAccounts();
+      switchType(job.content_type);
+      $("editing-badge").textContent = `正在编辑任务 #${job.id}`;
+      $("editing-badge").classList.remove("hidden");
+      $("btn-submit-main").textContent = "保存并入队发布";
+      $("f-title").value = job.title || "";
+      $("f-content").value = job.content || "";
+      $("f-format").value = job.content_format || "markdown";
+      $("f-topics").value = (job.topics || []).join(", ");
+      $("f-action").value = job.publish_action || "publish";
+      $("f-cover-mode").value = job.cover_mode || "auto";
+      $("f-original").checked = Boolean(job.original);
+      $("f-exclusive").checked = Boolean(job.exclusive);
+      STATE.bodyImages = (job.images || []).map(p => ({ path: p, name: p.split(/[\\/]/).pop(), url: guessUploadUrl(p) }));
+      STATE.coverImages = (job.cover_paths || []).map(p => ({ path: p, name: p.split(/[\\/]/).pop(), url: guessUploadUrl(p) }));
+      renderThumbs("body");
+      renderThumbs("cover");
+      updateCoverUi();
+      updateCounters();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function guessUploadUrl(pathStr) {
+      const name = String(pathStr || "").split(/[\\/]/).pop() || "";
+      if (String(pathStr || "").includes("uploads") && name) {
+        return `/api/toutiao/uploads/${encodeURIComponent(name)}`;
+      }
+      return "";
+    }
+
+    async function submitPublish(e, saveAsLocalDraft) {
+      if (e?.preventDefault) e.preventDefault();
+      const accIds = [...STATE.selectedAccountIds];
+      if (!accIds.length) {
+        showToast("请先在左侧勾选至少 1 个头条号账号", "err");
+        return;
+      }
+      const scheduledRaw = $("f-scheduled").value.trim();
+      const payload = {
+        content_type: STATE.contentType,
+        publish_action: $("f-action").value,
+        save_as_local_draft: Boolean(saveAsLocalDraft),
+        title: $("f-title").value.trim(),
+        content: $("f-content").value,
+        content_format: STATE.contentType === "article" ? $("f-format").value : "plain",
+        topics: $("f-topics").value,
+        images: STATE.bodyImages.map(i => i.path),
+        cover_mode: $("f-cover-mode").value,
+        cover_paths: STATE.coverImages.map(i => i.path),
+        original: $("f-original").checked,
+        exclusive: $("f-exclusive").checked,
+        scheduled_at: scheduledRaw || null,
+      };
+      try {
+        if (STATE.editingJobId) {
+          await api(`/api/toutiao/jobs/${STATE.editingJobId}`, {
+            method: "PATCH",
+            body: JSON.stringify({ account_id: accIds[0], ...payload }),
+          });
+          showToast(saveAsLocalDraft ? "草稿已更新" : "任务已更新并入队", "ok");
+        } else if (accIds.length === 1) {
+          await api("/api/toutiao/jobs", {
+            method: "POST",
+            body: JSON.stringify({ account_id: accIds[0], ...payload }),
+          });
+          showToast(saveAsLocalDraft ? "已暂存本地草稿" : "已加入今日头条发布队列", "ok");
+        } else {
+          await api("/api/toutiao/jobs/batch", {
+            method: "POST",
+            body: JSON.stringify({
+              account_ids: accIds,
+              stagger_minutes: Number($("f-stagger").value || 0),
+              ...payload,
+            }),
+          });
+          showToast(`已为 ${accIds.length} 个头条号创建批量发布任务`, "ok");
+        }
+        resetComposer();
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    function jobStatusPill(st) {
+      const m = {
+        draft: ["本地草稿", ""],
+        queued: ["排队中", "info"],
+        running: ["发布中", "warn"],
+        done: ["已完成", "ok"],
+        uncertain: ["待人工核对", "err"],
+        failed: ["失败", "err"],
+        canceled: ["已取消", ""],
+      };
+      const [label, cls] = m[st] || [st, ""];
+      return `<span class="pill ${cls}">${esc(label)}</span>`;
+    }
+
+    function renderJobs() {
+      const box = $("jobs-list");
+      const accMap = new Map(STATE.accounts.map(a => [a.id, a]));
+      if (!STATE.jobs.length) {
+        box.innerHTML = '<div class="muted" style="padding:16px 0;">暂无发布任务。</div>';
+        return;
+      }
+      box.innerHTML = STATE.jobs.map(j => {
+        const acc = accMap.get(j.account_id);
+        const accName = acc ? `#${acc.id} ${acc.name}${acc.nickname ? ` (${acc.nickname})` : ""}` : `账号 #${j.account_id}`;
+        const typeLabel = j.content_type === "article" ? "头条文章" : "微头条";
+        const actionLabel = j.publish_action === "draft" ? "存平台草稿" : "正式发布";
+        const snippet = j.content_type === "article"
+          ? `${j.title || "(无标题)"}\n${(j.content || "").slice(0, 140)}`
+          : (j.content || "(纯图片微头条)").slice(0, 180);
+        const snapName = j.debug_snapshot ? String(j.debug_snapshot).split(/[\\/]/).pop() : "";
+        return `
+          <div class="job-item">
+            <div class="job-head">
+              <div class="job-meta">
+                <strong>#${j.id}</strong>
+                <span class="pill brand">${typeLabel}</span>
+                <span class="pill">${actionLabel}</span>
+                ${jobStatusPill(j.status)}
+                <span class="muted">${esc(accName)}</span>
+              </div>
+              <span class="muted">${fmtTime(j.created_at)}</span>
+            </div>
+            <div class="job-body">${esc(snippet)}${(j.content || "").length > 180 ? "…" : ""}</div>
+            <div class="muted">
+              阶段：${esc(j.stage || "—")}
+              ${j.images?.length ? ` · 配图 ${j.images.length} 张` : ""}
+              ${j.cover_paths?.length ? ` · 封面 ${j.cover_paths.length} 张` : ""}
+              ${j.scheduled_at ? ` · 定时：${fmtTime(j.scheduled_at)}` : ""}
+            </div>
+            ${j.error ? `<div class="job-err">${esc(j.error)}</div>` : ""}
+            <div class="job-actions">
+              ${j.status === "draft" ? `<button class="btn sm" onclick="editDraftJob(${j.id})">编辑</button>` : ""}
+              ${j.status === "draft" ? `<button class="btn sm primary" onclick="promoteJob(${j.id})">入队发布</button>` : ""}
+              ${(j.status === "draft" || j.status === "queued" || j.status === "failed") ? `<button class="btn sm dark" onclick="runJobNow(${j.id})">立即执行</button>` : ""}
+              ${(j.status === "failed" || j.status === "canceled") ? `<button class="btn sm" onclick="retryJob(${j.id})">重新排队</button>` : ""}
+              ${(j.status === "queued" || j.status === "running") ? `<button class="btn sm danger" onclick="cancelJob(${j.id})">取消</button>` : ""}
+              ${j.result_url ? `<a class="btn sm" href="${esc(j.result_url)}" target="_blank" rel="noopener">查看结果页</a>` : ""}
+              ${snapName ? `<a class="btn sm" href="/api/toutiao/debug/${encodeURIComponent(snapName)}" target="_blank" rel="noopener">调试截图</a>` : ""}
+              ${j.status !== "running" ? `<button class="btn sm danger" onclick="deleteJob(${j.id})">删除</button>` : ""}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function promoteJob(id) {
+      try { await api(`/api/toutiao/jobs/${id}/promote`, { method: "POST" }); await refreshAll(); showToast("草稿已加入发布队列", "ok"); }
+      catch (e) { showToast(e.message, "err"); }
+    }
+    async function runJobNow(id) {
+      try { await api(`/api/toutiao/jobs/${id}/run`, { method: "POST" }); await refreshAll(); showToast("已立即启动发布任务", "ok"); }
+      catch (e) { showToast(e.message, "err"); }
+    }
+    async function retryJob(id) {
+      try { await api(`/api/toutiao/jobs/${id}/retry`, { method: "POST" }); await refreshAll(); showToast("已重新排队", "ok"); }
+      catch (e) { showToast(e.message, "err"); }
+    }
+    async function cancelJob(id) {
+      try { await api(`/api/toutiao/jobs/${id}/cancel`, { method: "POST" }); await refreshAll(); showToast("已取消任务", "ok"); }
+      catch (e) { showToast(e.message, "err"); }
+    }
+    async function deleteJob(id) {
+      if (!confirm(`确定删除任务 #${id}？`)) return;
+      try { await api(`/api/toutiao/jobs/${id}`, { method: "DELETE" }); await refreshAll(); showToast("已删除任务", "ok"); }
+      catch (e) { showToast(e.message, "err"); }
+    }
+
+    async function openSelectorsModal() {
+      try {
+        const res = await api("/api/toutiao/selectors");
+        $("selectors-json").value = JSON.stringify(res.selectors || {}, null, 2);
+        $("selectors-modal").classList.add("open");
+      } catch (e) {
+        showToast("加载选择器失败: " + e.message, "err");
+      }
+    }
+    function closeSelectorsModal() { $("selectors-modal").classList.remove("open"); }
+    async function saveSelectors() {
+      try {
+        const parsed = JSON.parse($("selectors-json").value);
+        await api("/api/toutiao/selectors", { method: "PUT", body: JSON.stringify({ selectors: parsed }) });
+        closeSelectorsModal();
+        showToast("选择器配置已保存并立即生效", "ok");
+      } catch (e) {
+        showToast("保存失败（请检查 JSON 格式）: " + e.message, "err");
+      }
+    }
+
+    async function loadStatus() {
+      const st = await api("/api/toutiao/status");
+      $("stat-acc").textContent = `账号 ${st.accounts_logged_in}/${st.accounts_total}`;
+      $("stat-queued").textContent = `排队 ${st.counts?.queued || 0}`;
+      $("stat-running").textContent = `发布中 ${st.counts?.running || 0}`;
+      $("stat-done").textContent = `已完成 ${st.counts?.done || 0}`;
+      const unc = st.counts?.uncertain || 0;
+      $("stat-uncertain").textContent = `待核对 ${unc}`;
+      $("stat-uncertain").classList.toggle("hidden", unc === 0);
+    }
+
+    async function loadAccounts() {
+      const res = await api("/api/toutiao/accounts");
+      STATE.accounts = res.accounts || [];
+      renderAccounts();
+    }
+
+    async function loadJobs() {
+      const p = new URLSearchParams();
+      if ($("filter-type").value) p.set("content_type", $("filter-type").value);
+      if ($("filter-status").value) p.set("status", $("filter-status").value);
+      const res = await api("/api/toutiao/jobs?" + p.toString());
+      STATE.jobs = res.jobs || [];
+      renderJobs();
+    }
+
+    async function refreshAll() {
+      try {
+        await Promise.all([loadStatus(), loadAccounts(), loadJobs()]);
+      } catch (e) {
+        showToast("刷新失败: " + e.message, "err");
+      }
+    }
+
+    renderThumbs("body");
+    renderThumbs("cover");
+    updateCoverUi();
+    refreshAll();
+    setInterval(() => {
+      const hasActive = STATE.jobs.some(j => j.status === "running" || j.status === "queued");
+      if (hasActive) refreshAll();
+    }, 4000);
+  </script>
+</body>
+</html>
