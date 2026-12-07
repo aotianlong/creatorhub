@@ -33,3 +33,4 @@ __all__ = [
     "pick_authorized_cli_client", "cli_comment_to_parsed_record",
     "normalize_cli_search_item", "install_douyin_open_cli",
 ]
+from .publish_patch import publish_douyin  # noqa: E402, F811
