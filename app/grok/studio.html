@@ -1,0 +1,1061 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Grok 视频生成工作台 · CreatorHub</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f1f3f6;
+      --border: #e2e6ee;
+      --text: #141821;
+      --muted: #5d6677;
+      --accent: #18181b;
+      --accent-fg: #ffffff;
+      --brand: #2563eb;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 6px 20px rgba(15, 23, 42, .04);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c0e13;
+        --surface: #141821;
+        --surface-2: #1c2230;
+        --border: #272f40;
+        --text: #eef1f7;
+        --muted: #98a2b3;
+        --accent: #eef1f7;
+        --accent-fg: #0c0e13;
+        --brand: #60a5fa;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #ef4444;
+        --shadow: 0 2px 12px rgba(0, 0, 0, .35);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    a { color: inherit; text-decoration: none; }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+    .brand-tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+    .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, var(--border)); }
+    .pill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+    .pill.brand { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 35%, var(--border)); }
+
+    .layout {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; padding: 14px; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 16px;
+    }
+    .card + .card { margin-top: 16px; }
+    .card-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-hd h2 { margin: 0; font-size: 15px; font-weight: 700; }
+    .sub { font-size: 12px; color: var(--muted); }
+
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 11px; }
+    .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    input:focus, select:focus, textarea:focus {
+      outline: 2px solid color-mix(in srgb, var(--brand) 45%, transparent);
+      border-color: var(--brand);
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 720px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity .15s, border-color .15s;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--brand); }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+    .btn.brand { background: var(--brand); color: #fff; border-color: transparent; }
+    .btn.danger { color: var(--err); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+    .tabs {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      gap: 4px;
+    }
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+
+    .acc-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px;
+      margin-bottom: 10px;
+      background: var(--surface-2);
+    }
+    .acc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .acc-name { font-weight: 700; font-size: 13px; }
+    .acc-meta { font-size: 11.5px; color: var(--muted); word-break: break-all; margin-bottom: 8px; }
+
+    .upload-zone {
+      border: 1.5px dashed var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      background: var(--surface-2);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .upload-preview {
+      width: 68px;
+      height: 68px;
+      object-fit: cover;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: none;
+    }
+
+    .jobs-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
+    @media (max-width: 520px) { .jobs-list { grid-template-columns: 1fr; } }
+    .job-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-2);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .job-media {
+      background: #05070b;
+      aspect-ratio: 16 / 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+    .job-media video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+    .job-placeholder {
+      padding: 16px;
+      text-align: center;
+      color: #cbd5e1;
+      font-size: 12.5px;
+    }
+    .job-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .job-prompt {
+      font-size: 13px;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      white-space: pre-wrap;
+    }
+    .job-err {
+      font-size: 12px;
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 10%, transparent);
+      border: 1px solid color-mix(in srgb, var(--err) 30%, transparent);
+      border-radius: 8px;
+      padding: 7px 9px;
+      word-break: break-word;
+    }
+    .job-ref-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+    .job-ref-row img { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; border: 1px solid var(--border); }
+
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--surface);
+      color: var(--text);
+      padding: 18px;
+      width: min(520px, 92vw);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, .4);
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, .55); backdrop-filter: blur(2px); }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 60;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, .25);
+      display: none;
+    }
+    .hidden { display: none !important; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <a class="btn sm" href="/">← 返回工作台</a>
+      <h1>Grok 视频生成工作台</h1>
+      <span class="brand-tag">grok.com/imagine</span>
+    </div>
+    <div class="header-actions">
+      <span class="pill" id="stat-summary">加载中…</span>
+      <button class="btn sm" type="button" id="btn-refresh">刷新</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左栏：独立 Grok 账号与浏览器环境 -->
+    <aside>
+      <section class="card">
+        <div class="card-hd">
+          <h2>Grok 账号（独立 Profile）</h2>
+          <span class="sub" id="acc-count">0 个</span>
+        </div>
+        <p class="sub" style="margin-top:0">
+          每个账号使用独立持久化浏览器目录与代理，不改动上游账号表。首次点击「打开浏览器登录」，在弹出窗口完成登录或人机验证后即可复用。
+        </p>
+        <div id="acc-list"></div>
+
+        <details id="add-acc-box" open style="margin-top:10px">
+          <summary style="cursor:pointer;font-size:13px;font-weight:600;margin-bottom:8px">新增 Grok 账号</summary>
+          <form id="form-add-acc">
+            <div class="field">
+              <label for="acc-name">账号备注名</label>
+              <input id="acc-name" type="text" placeholder="例如：Grok 主号" required />
+            </div>
+            <div class="field">
+              <label for="acc-proxy">代理地址（可选，支持 http / socks5）</label>
+              <input id="acc-proxy" type="text" placeholder="http://127.0.0.1:7890" />
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="acc-tz">时区</label>
+                <input id="acc-tz" type="text" value="America/Los_Angeles" />
+              </div>
+              <div class="field">
+                <label for="acc-note">说明</label>
+                <input id="acc-note" type="text" placeholder="SuperGrok / Free" />
+              </div>
+            </div>
+            <button class="btn primary" type="submit" style="width:100%">创建账号</button>
+          </form>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-hd"><h2>自动化调用入口</h2></div>
+        <div class="sub">
+          <p style="margin:0 0 6px">CLI：</p>
+          <code class="mono">.venv/bin/python -m app.grok.cli --help</code>
+          <p style="margin:10px 0 6px">MCP Server（stdio）：</p>
+          <code class="mono">.venv/bin/python -m app.grok.mcp_server</code>
+          <p style="margin:10px 0 0">若 grok.com 页面改版，可在 <code class="mono">data/grok/selectors.json</code> 覆写选择器。</p>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 主栏：生成表单 + 队列成片 -->
+    <section>
+      <div class="card">
+        <div class="card-hd">
+          <h2>创建视频生成任务</h2>
+          <div class="tabs" role="tablist">
+            <button class="tab-btn active" type="button" data-pane="single">单条生成</button>
+            <button class="tab-btn" type="button" data-pane="batch">批量队列</button>
+          </div>
+        </div>
+
+        <!-- 单条生成 -->
+        <form id="form-single">
+          <div class="grid-2">
+            <div class="field">
+              <label for="s-account">执行账号</label>
+              <select id="s-account" required></select>
+            </div>
+            <div class="field">
+              <label for="s-mode">生成模式</label>
+              <select id="s-mode">
+                <option value="text_to_video">文生视频（Text-to-Video）</option>
+                <option value="image_to_video">图生视频（Image-to-Video）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field" id="s-image-wrap">
+            <label for="s-image-file">参考图（图生视频必填；文生视频可选）</label>
+            <div class="upload-zone">
+              <img id="s-image-preview" class="upload-preview" alt="参考图预览" />
+              <div style="flex:1;min-width:180px">
+                <input id="s-image-file" type="file" accept="image/*" />
+                <div class="sub" id="s-image-status" style="margin-top:4px">未选择图片</div>
+              </div>
+              <button class="btn sm hidden" type="button" id="s-image-clear">清除</button>
+            </div>
+            <input id="s-image-path" type="hidden" />
+          </div>
+
+          <div class="field">
+            <label for="s-prompt">视频提示词（Prompt）</label>
+            <textarea id="s-prompt" placeholder="描述画面运动、镜头运镜、光影风格或声音氛围，例如：Cinematic slow push-in, gentle breeze moving hair, golden hour lighting, realistic motion"></textarea>
+          </div>
+
+          <div class="grid-4">
+            <div class="field">
+              <label for="s-ratio">画幅比例</label>
+              <select id="s-ratio">
+                <option value="">页面默认</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="16:9">16:9 横屏</option>
+                <option value="1:1">1:1 方形</option>
+                <option value="2:3">2:3</option>
+                <option value="3:2">3:2</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s-dur">时长（秒）</label>
+              <select id="s-dur">
+                <option value="0">页面默认</option>
+                <option value="5">5 秒</option>
+                <option value="6">6 秒</option>
+                <option value="8">8 秒</option>
+                <option value="10">10 秒</option>
+                <option value="15">15 秒</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s-res">分辨率</label>
+              <select id="s-res">
+                <option value="">页面默认</option>
+                <option value="480p">480p</option>
+                <option value="720p">720p</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s-preset">风格模式</label>
+              <select id="s-preset">
+                <option value="">页面默认</option>
+                <option value="normal">Normal</option>
+                <option value="fun">Fun</option>
+                <option value="custom">Custom</option>
+                <option value="spicy">Spicy</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn brand" type="submit" id="btn-submit-single">加入生成队列</button>
+            <span class="sub">生成完成后 MP4 自动保存至 <code class="mono">media/grok/</code></span>
+          </div>
+        </form>
+
+        <!-- 批量队列 -->
+        <form id="form-batch" class="hidden">
+          <div class="grid-2">
+            <div class="field">
+              <label for="b-account">执行账号</label>
+              <select id="b-account" required></select>
+            </div>
+            <div class="field">
+              <label for="b-mode">批量模式</label>
+              <select id="b-mode">
+                <option value="text_to_video">批量文生视频（每行 1 条提示词）</option>
+                <option value="image_to_video">批量图生视频（多选图片 + 逐行或统一提示词）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field hidden" id="b-images-wrap">
+            <label for="b-image-files">批量上传参考图（可多选，每张图生成 1 条视频）</label>
+            <input id="b-image-files" type="file" accept="image/*" multiple />
+            <div class="sub" id="b-images-status">未选择图片</div>
+          </div>
+
+          <div class="field">
+            <label for="b-prompts">提示词列表（每行一条；图生视频若只填 1 行则复用到全部图片）</label>
+            <textarea id="b-prompts" style="min-height:130px" placeholder="第一条视频提示词&#10;第二条视频提示词&#10;第三条视频提示词"></textarea>
+          </div>
+
+          <div class="grid-4">
+            <div class="field">
+              <label for="b-ratio">统一画幅</label>
+              <select id="b-ratio">
+                <option value="">页面默认</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="16:9">16:9 横屏</option>
+                <option value="1:1">1:1 方形</option>
+                <option value="2:3">2:3</option>
+                <option value="3:2">3:2</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="b-dur">统一时长</label>
+              <select id="b-dur">
+                <option value="0">页面默认</option>
+                <option value="5">5 秒</option>
+                <option value="6">6 秒</option>
+                <option value="8">8 秒</option>
+                <option value="10">10 秒</option>
+                <option value="15">15 秒</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="b-res">分辨率</label>
+              <select id="b-res">
+                <option value="">页面默认</option>
+                <option value="480p">480p</option>
+                <option value="720p">720p</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="b-preset">风格模式</label>
+              <select id="b-preset">
+                <option value="">页面默认</option>
+                <option value="normal">Normal</option>
+                <option value="fun">Fun</option>
+                <option value="custom">Custom</option>
+                <option value="spicy">Spicy</option>
+              </select>
+            </div>
+          </div>
+
+          <button class="btn brand" type="submit" id="btn-submit-batch">批量加入队列</button>
+        </form>
+      </div>
+
+      <!-- 任务列表 -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>生成队列与本地成片</h2>
+          <div class="btn-row">
+            <select id="filter-status" style="width:auto">
+              <option value="">全部状态</option>
+              <option value="running">生成中</option>
+              <option value="queued">排队中</option>
+              <option value="done">已完成</option>
+              <option value="failed">失败</option>
+              <option value="canceled">已取消</option>
+            </select>
+          </div>
+        </div>
+        <div id="jobs-list" class="jobs-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 发送到多平台发布弹窗 -->
+  <dialog id="dlg-publish">
+    <form id="form-publish">
+      <div class="card-hd">
+        <h2>发送到 CreatorHub 多平台发布</h2>
+        <button class="btn sm" type="button" id="btn-close-pub">关闭</button>
+      </div>
+      <input type="hidden" id="pub-job-id" />
+      <div class="field">
+        <label for="pub-account">选择目标平台账号</label>
+        <select id="pub-account" required></select>
+      </div>
+      <div class="field">
+        <label for="pub-title">作品标题</label>
+        <input id="pub-title" type="text" placeholder="留空自动使用提示词前 30 字" />
+      </div>
+      <div class="field">
+        <label for="pub-desc">作品描述 / 正文</label>
+        <textarea id="pub-desc" style="min-height:74px"></textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pub-topics">话题（逗号分隔）</label>
+          <input id="pub-topics" type="text" placeholder="AI视频, Grok" />
+        </div>
+        <div class="field">
+          <label for="pub-mode">入队方式</label>
+          <select id="pub-mode">
+            <option value="local_draft">存为 CreatorHub 本地草稿（推荐）</option>
+            <option value="platform_draft">直接入队存到平台草稿箱</option>
+            <option value="publish_now">直接入队发布</option>
+          </select>
+        </div>
+      </div>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:8px">
+        <button class="btn" type="button" id="btn-cancel-pub">取消</button>
+        <button class="btn brand" type="submit">确认发送</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const state = {
+      accounts: [],
+      jobs: [],
+      pubAccounts: [],
+      batchImages: [],
+    };
+
+    function toast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      let data = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok) {
+        const msg = (data && (data.detail || data.message)) || `HTTP ${res.status}`;
+        throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+      }
+      return data;
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function statusMeta(st) {
+      return {
+        logged_in: ["已登录", "ok"],
+        pending: ["待登录", "warn"],
+        expired: ["登录失效", "err"],
+        needs_verify: ["需安全验证", "warn"],
+        queued: ["排队中", ""],
+        running: ["生成中", "brand"],
+        done: ["已完成", "ok"],
+        failed: ["失败", "err"],
+        canceled: ["已取消", ""],
+      }[st] || [st || "-", ""];
+    }
+
+    function fmtSize(bytes) {
+      if (!bytes) return "";
+      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+      return Math.round(bytes / 1024) + " KB";
+    }
+
+    function renderAccounts() {
+      const list = $("acc-list");
+      $("acc-count").textContent = `${state.accounts.length} 个`;
+      if (!state.accounts.length) {
+        list.innerHTML = `<div class="sub" style="padding:10px 0">暂无 Grok 账号，请先在下方创建一个账号。</div>`;
+      } else {
+        list.innerHTML = state.accounts.map((a) => {
+          const [label, cls] = statusMeta(a.status);
+          return `
+            <div class="acc-item">
+              <div class="acc-top">
+                <span class="acc-name">#${a.id} ${esc(a.name)}</span>
+                <span class="pill ${cls}">${esc(label)}</span>
+              </div>
+              <div class="acc-meta">
+                代理：${esc(a.proxy || "直连/系统代理")}<br>
+                时区：${esc(a.timezone_id)}${a.note ? " · " + esc(a.note) : ""}
+              </div>
+              <div class="btn-row">
+                <button class="btn sm primary" type="button" onclick="openLogin(${a.id})">打开浏览器登录</button>
+                <button class="btn sm" type="button" onclick="verifyLogin(${a.id})">检测登录态</button>
+                <button class="btn sm" type="button" onclick="editProxy(${a.id})">代理</button>
+                <button class="btn sm" type="button" onclick="closeBrowser(${a.id})">关窗口</button>
+                <button class="btn sm danger" type="button" onclick="delAccount(${a.id})">删</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      for (const selId of ["s-account", "b-account"]) {
+        const sel = $(selId);
+        const prev = sel.value;
+        sel.innerHTML = state.accounts.length
+          ? state.accounts.map((a) => `<option value="${a.id}">#${a.id} ${esc(a.name)} (${statusMeta(a.status)[0]})</option>`).join("")
+          : `<option value="">请先创建 Grok 账号</option>`;
+        if (prev && state.accounts.some((a) => String(a.id) === String(prev))) {
+          sel.value = prev;
+        }
+      }
+    }
+
+    function accountName(id) {
+      const found = state.accounts.find((a) => a.id === id);
+      return found ? `#${found.id} ${found.name}` : `账号 #${id}`;
+    }
+
+    function renderJobs() {
+      const box = $("jobs-list");
+      const filter = $("filter-status").value;
+      const rows = filter ? state.jobs.filter((j) => j.status === filter) : state.jobs;
+      if (!rows.length) {
+        box.innerHTML = `<div class="sub" style="padding:18px 0">暂无任务记录。</div>`;
+        return;
+      }
+      box.innerHTML = rows.map((j) => {
+        const [stLabel, stCls] = statusMeta(j.status);
+        const modeLabel = j.mode === "image_to_video" ? "图生视频" : "文生视频";
+        const metaParts = [
+          j.aspect_ratio,
+          j.duration_seconds ? `${j.duration_seconds}s` : "",
+          j.resolution,
+          j.video_preset,
+          j.video_duration ? `实测 ${j.video_duration.toFixed(1)}s` : "",
+          j.video_width && j.video_height ? `${j.video_width}×${j.video_height}` : "",
+          fmtSize(j.file_size),
+        ].filter(Boolean);
+        const mediaHtml = j.output_exists
+          ? `<video controls playsinline preload="metadata" ${j.thumb_exists ? `poster="${j.thumb_url}"` : ""} src="${j.video_url}"></video>`
+          : `<div class="job-placeholder">${esc(j.stage || stLabel)}${j.status === "running" ? "<br><span style='opacity:.7'>正在操作有头浏览器窗口…</span>" : ""}</div>`;
+        const refHtml = j.image_exists
+          ? `<div class="job-ref-row"><img src="${j.image_url}" alt="参考图" /><span>已附参考图</span></div>`
+          : "";
+        const errHtml = j.error
+          ? `<div class="job-err">${esc(j.error)}${j.debug_snapshot ? `<div class="mono" style="margin-top:4px;opacity:.85">快照: ${esc(j.debug_snapshot)}</div>` : ""}</div>`
+          : "";
+        const pubNote = (j.publish_task_ids && j.publish_task_ids.length)
+          ? `<span class="pill ok">已关联发布 #${j.publish_task_ids.join(", #")}</span>`
+          : "";
+        return `
+          <article class="job-card">
+            <div class="job-media">${mediaHtml}</div>
+            <div class="job-body">
+              <div class="job-head">
+                <div class="btn-row" style="gap:6px">
+                  <span class="pill ${stCls}">#${j.id} ${esc(stLabel)}</span>
+                  <span class="pill">${modeLabel}</span>
+                  ${pubNote}
+                </div>
+                <span class="sub">${esc(accountName(j.account_id))}</span>
+              </div>
+              ${refHtml}
+              <div class="job-prompt" title="${esc(j.prompt)}">${esc(j.prompt || "（无文本提示词）")}</div>
+              <div class="sub">${esc(j.stage || "")}${metaParts.length ? " · " + esc(metaParts.join(" · ")) : ""}</div>
+              ${errHtml}
+              <div class="btn-row" style="margin-top:auto;padding-top:4px">
+                ${j.output_exists ? `<a class="btn sm" href="${j.video_url}?download=1">下载 MP4</a>` : ""}
+                ${j.output_exists ? `<button class="btn sm brand" type="button" onclick="openPublishModal(${j.id})">发送到发布</button>` : ""}
+                ${j.output_exists ? `<button class="btn sm" type="button" onclick="sendToRemix(${j.id})">导入二创</button>` : ""}
+                ${(j.status === "queued" || j.status === "running") ? `<button class="btn sm danger" type="button" onclick="cancelJob(${j.id})">取消</button>` : ""}
+                ${(j.status === "failed" || j.status === "canceled") ? `<button class="btn sm" type="button" onclick="retryJob(${j.id})">重试</button>` : ""}
+                ${j.status !== "running" ? `<button class="btn sm danger" type="button" onclick="deleteJob(${j.id})">删除</button>` : ""}
+              </div>
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    async function refreshAll(silent = false) {
+      try {
+        const [accData, jobData, stData] = await Promise.all([
+          api("/api/grok/accounts"),
+          api("/api/grok/jobs?limit=150"),
+          api("/api/grok/status"),
+        ]);
+        state.accounts = accData.accounts || [];
+        state.jobs = jobData.jobs || [];
+        const c = stData.job_counts || {};
+        $("stat-summary").textContent = `运行 ${c.running || 0} · 排队 ${c.queued || 0} · 完成 ${c.done || 0} · 失败 ${c.failed || 0}`;
+        renderAccounts();
+        renderJobs();
+      } catch (err) {
+        if (!silent) toast("刷新失败: " + err.message);
+      }
+    }
+
+    async function openLogin(id) {
+      try {
+        const res = await api(`/api/grok/accounts/${id}/open-login`, { method: "POST" });
+        toast(res.message || "已打开浏览器");
+      } catch (e) { toast(e.message); }
+    }
+
+    async function verifyLogin(id) {
+      try {
+        const res = await api(`/api/grok/accounts/${id}/verify-login`, { method: "POST" });
+        toast(res.logged_in ? `账号 #${id} 已登录` : `未登录: ${res.detail}`);
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function closeBrowser(id) {
+      try {
+        await api(`/api/grok/accounts/${id}/close-browser`, { method: "POST" });
+        toast(`已关闭账号 #${id} 浏览器窗口`);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function editProxy(id) {
+      const acc = state.accounts.find((a) => a.id === id);
+      const next = prompt("输入新的代理地址（留空表示直连/系统代理）：", acc ? acc.proxy : "");
+      if (next === null) return;
+      try {
+        await api(`/api/grok/accounts/${id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ proxy: next.trim() }),
+        });
+        toast("代理已更新");
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function delAccount(id) {
+      if (!confirm(`确认删除 Grok 账号 #${id}？（本地浏览器 Profile 可在删除后手动清理）`)) return;
+      try {
+        await api(`/api/grok/accounts/${id}`, { method: "DELETE" });
+        toast("账号已删除");
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function cancelJob(id) {
+      try {
+        await api(`/api/grok/jobs/${id}/cancel`, { method: "POST" });
+        toast(`任务 #${id} 已取消`);
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function retryJob(id) {
+      try {
+        await api(`/api/grok/jobs/${id}/retry`, { method: "POST" });
+        toast(`任务 #${id} 已重新加入队列`);
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function deleteJob(id) {
+      const delFiles = confirm(`删除任务 #${id} 记录？点击「确定」仅删记录，如需同时删本地 MP4 请手动清理或用 API。`) ? false : null;
+      if (delFiles === null) return;
+      try {
+        await api(`/api/grok/jobs/${id}?delete_files=false`, { method: "DELETE" });
+        toast(`已删除任务 #${id}`);
+        await refreshAll(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function openPublishModal(jobId) {
+      const job = state.jobs.find((j) => j.id === jobId);
+      if (!job) return;
+      try {
+        const res = await api("/api/grok/publish-accounts");
+        state.pubAccounts = res.accounts || [];
+      } catch (e) {
+        toast("加载发布账号失败: " + e.message);
+        return;
+      }
+      const sel = $("pub-account");
+      if (!state.pubAccounts.length) {
+        toast("CreatorHub 暂无可用发布账号，请先在主工作台登录任意发布平台账号");
+        return;
+      }
+      sel.innerHTML = state.pubAccounts.map((a) =>
+        `<option value="${a.id}">[${esc(a.platform)}] ${esc(a.nickname)}${a.ready ? "" : " (未登录)"}</option>`
+      ).join("");
+      $("pub-job-id").value = String(jobId);
+      $("pub-title").value = (job.prompt || "").slice(0, 30);
+      $("pub-desc").value = job.prompt || "";
+      $("pub-topics").value = "";
+      $("dlg-publish").showModal();
+    }
+
+    async function sendToRemix(jobId) {
+      try {
+        const res = await api(`/api/grok/jobs/${jobId}/send-to-remix`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_platform: "douyin" }),
+        });
+        const pid = res.project && res.project.id;
+        toast(`已导入视频二创工坊（工程 #${pid || "?"}），可返回主工作台「视频二创」继续编辑`);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function uploadOneImage(file) {
+      const fd = new FormData();
+      fd.append("file", file);
+      return await api("/api/grok/upload-image", { method: "POST", body: fd });
+    }
+
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const pane = btn.dataset.pane;
+        $("form-single").classList.toggle("hidden", pane !== "single");
+        $("form-batch").classList.toggle("hidden", pane !== "batch");
+      });
+    });
+
+    $("b-mode").addEventListener("change", () => {
+      $("b-images-wrap").classList.toggle("hidden", $("b-mode").value !== "image_to_video");
+    });
+
+    $("s-image-file").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      $("s-image-status").textContent = "上传中…";
+      try {
+        const res = await uploadOneImage(file);
+        $("s-image-path").value = res.image_path;
+        $("s-image-status").textContent = `已上传: ${res.filename} (${fmtSize(res.size)})`;
+        $("s-image-preview").src = URL.createObjectURL(file);
+        $("s-image-preview").style.display = "block";
+        $("s-image-clear").classList.remove("hidden");
+        $("s-mode").value = "image_to_video";
+      } catch (err) {
+        $("s-image-status").textContent = "上传失败: " + err.message;
+        toast(err.message);
+      }
+    });
+
+    $("s-image-clear").addEventListener("click", () => {
+      $("s-image-file").value = "";
+      $("s-image-path").value = "";
+      $("s-image-preview").style.display = "none";
+      $("s-image-clear").classList.add("hidden");
+      $("s-image-status").textContent = "未选择图片";
+    });
+
+    $("b-image-files").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      state.batchImages = [];
+      if (!files.length) {
+        $("b-images-status").textContent = "未选择图片";
+        return;
+      }
+      $("b-images-status").textContent = `正在上传 ${files.length} 张图片…`;
+      try {
+        for (const f of files) {
+          const res = await uploadOneImage(f);
+          state.batchImages.push(res.image_path);
+        }
+        $("b-images-status").textContent = `已上传 ${state.batchImages.length} 张参考图`;
+      } catch (err) {
+        $("b-images-status").textContent = "上传失败: " + err.message;
+        toast(err.message);
+      }
+    });
+
+    $("form-add-acc").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/grok/accounts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("acc-name").value.trim(),
+            proxy: $("acc-proxy").value.trim(),
+            timezone_id: $("acc-tz").value.trim() || "America/Los_Angeles",
+            note: $("acc-note").value.trim(),
+          }),
+        });
+        $("acc-name").value = "";
+        $("acc-note").value = "";
+        toast("Grok 账号已创建");
+        await refreshAll(true);
+      } catch (err) { toast(err.message); }
+    });
+
+    $("form-single").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const accId = Number($("s-account").value);
+      if (!accId) { toast("请先创建并选择 Grok 账号"); return; }
+      try {
+        const res = await api("/api/grok/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            account_id: accId,
+            mode: $("s-mode").value,
+            prompt: $("s-prompt").value.trim(),
+            image_path: $("s-image-path").value.trim(),
+            aspect_ratio: $("s-ratio").value,
+            duration_seconds: Number($("s-dur").value || 0),
+            resolution: $("s-res").value,
+            video_preset: $("s-preset").value,
+          }),
+        });
+        toast(`已加入生成队列（任务 #${res.job.id}）`);
+        await refreshAll(true);
+      } catch (err) { toast(err.message); }
+    });
+
+    $("form-batch").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const accId = Number($("b-account").value);
+      if (!accId) { toast("请先创建并选择 Grok 账号"); return; }
+      const mode = $("b-mode").value;
+      const lines = $("b-prompts").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      let items = [];
+      if (mode === "image_to_video") {
+        if (!state.batchImages.length) { toast("请先上传至少 1 张参考图"); return; }
+        items = state.batchImages.map((img, idx) => ({
+          mode,
+          image_path: img,
+          prompt: lines[idx] ?? (lines.length === 1 ? lines[0] : ""),
+        }));
+      } else {
+        if (!lines.length) { toast("请至少输入 1 行提示词"); return; }
+        items = lines.map((p) => ({ mode, prompt: p }));
+      }
+      try {
+        const res = await api("/api/grok/jobs/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            account_id: accId,
+            mode,
+            aspect_ratio: $("b-ratio").value,
+            duration_seconds: Number($("b-dur").value || 0),
+            resolution: $("b-res").value,
+            video_preset: $("b-preset").value,
+            items,
+          }),
+        });
+        toast(`已批量加入 ${res.count} 条任务（批次 ${res.batch_id}）`);
+        await refreshAll(true);
+      } catch (err) { toast(err.message); }
+    });
+
+    $("form-publish").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const jobId = Number($("pub-job-id").value);
+      const pubMode = $("pub-mode").value;
+      const payload = {
+        account_id: Number($("pub-account").value),
+        title: $("pub-title").value.trim(),
+        desc: $("pub-desc").value.trim(),
+        topics: $("pub-topics").value.trim(),
+        save_as_draft: pubMode === "local_draft",
+        publish_action: pubMode === "platform_draft" ? "draft" : "publish",
+      };
+      try {
+        const res = await api(`/api/grok/jobs/${jobId}/publish`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        $("dlg-publish").close();
+        toast(`已创建 CreatorHub 发布任务 #${res.publish_task.id}`);
+        await refreshAll(true);
+      } catch (err) { toast(err.message); }
+    });
+
+    $("btn-close-pub").addEventListener("click", () => $("dlg-publish").close());
+    $("btn-cancel-pub").addEventListener("click", () => $("dlg-publish").close());
+    $("btn-refresh").addEventListener("click", () => refreshAll(false));
+    $("filter-status").addEventListener("change", renderJobs);
+
+    refreshAll(true);
+    setInterval(() => {
+      const hasActive = state.jobs.some((j) => j.status === "queued" || j.status === "running");
+      if (hasActive || document.visibilityState === "visible") {
+        refreshAll(true);
+      }
+    }, 4000);
+  </script>
+</body>
+</html>

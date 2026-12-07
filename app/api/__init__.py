@@ -96,3 +96,5 @@ def register_routes(app: FastAPI) -> None:
             }
         )
     )
+    from ..grok.plugin import install_grok_plugin
+    install_grok_plugin(app)

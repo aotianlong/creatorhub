@@ -38,6 +38,7 @@
 | --- | --- | --- | --- |
 | 部署托管 | `ecosystem.config.cjs`、`pm2.sh`、`README.md` | 仅在 `README.md` 追加 PM2 小节 | PM2 常驻进程托管与开机自启脚本 |
 | 快手发布增强 | `app/platforms/kuaishou/publish_patch.py`、`app/platforms/kuaishou/__init__.py` | `publish.py` **0 行改动**；`__init__.py` 末尾追加 1 行导入 | 自定义封面稳健上传、500 字描述/话题预算与超限重试、引导弹窗关闭、微应用加载失败自动刷新 |
+| Grok 网页视频生成 | `app/grok/*`、`app/api/__init__.py` | 上游前端/模型/浏览器管理器 **0 行改动**；`app/api/__init__.py` 末尾追加 2 行插件挂载 | 独立 Grok 账号与持久化浏览器 Profile、文生视频/图生视频、批量队列自动下载 MP4、独立 `/grok` 工作台与主面板侧边栏注入、一键发送到多平台发布/二创工坊、CLI 与独立 MCP Server |
 | 维护规范 | `FORK_GUIDE.md` | 独立新文件（0 冲突） | 本 Fork 的上游低冲突开发与同步规范 |
 
 ---

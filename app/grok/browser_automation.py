@@ -1,0 +1,963 @@
+"""Grok (grok.com/imagine) 网页视频生成浏览器自动化引擎。
+
+设计要点：
+- 复用 CreatorHub 的 BrowserManager + Identity（独立持久化 Profile、代理、防关联指纹）。
+- 始终在有头浏览器窗口运行；遇到 Cloudflare / 人机验证或登录拦截时绝不尝试绕过，
+  而是提示用户在可见浏览器窗口中人工处理。
+- 3 层冗余捕获生成视频（页面下载按钮 -> 浏览器上下文鉴权请求 -> 页面内 fetch/blob），
+  并支持通过 data/grok/selectors.json 热覆写选择器以应对网页改版。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import json
+import logging
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from app.browser.human_interaction import (
+    DEFAULT_HUMAN_ENGINE,
+    human_click_first,
+    human_fill_first,
+    human_wait,
+)
+from app.browser.manager import BrowserManager
+
+from .store import build_grok_identity, grok_data_dir, grok_media_dir
+
+GROK_HOME_URL = "https://grok.com/"
+GROK_IMAGINE_URL = "https://grok.com/imagine"
+_DEBUG_DIR = Path("./data/debug")
+
+_log = logging.getLogger("creatorhub.grok.browser")
+
+_DEFAULT_SELECTORS: dict[str, tuple[str, ...]] = {
+    "prompt_input": (
+        'textarea[placeholder*="Imagine" i]',
+        'textarea[placeholder*="video" i]',
+        'textarea[placeholder*="Describe" i]',
+        'textarea[placeholder*="Type to imagine" i]',
+        'textarea[placeholder*="想象"]',
+        'textarea[placeholder*="描述"]',
+        'textarea[placeholder*="视频"]',
+        'div[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"][data-placeholder]',
+        'div[contenteditable="true"]',
+        'textarea',
+    ),
+    "video_mode_trigger": (
+        'button[role="tab"]:has-text("Video")',
+        'button[role="tab"]:has-text("视频")',
+        'button:has-text("Video")',
+        'button:has-text("Make video")',
+        'button:has-text("视频")',
+        'button:has-text("生成视频")',
+        '[role="menuitem"]:has-text("Video")',
+        '[role="option"]:has-text("Video")',
+        '[data-testid*="video" i]',
+    ),
+    "settings_trigger": (
+        'button[aria-label*="Settings" i]',
+        'button[aria-label*="Aspect" i]',
+        'button[aria-label*="Ratio" i]',
+        'button[aria-label*="Options" i]',
+        'button[aria-label*="Duration" i]',
+        'button[aria-label*="设置"]',
+        'button[aria-label*="比例"]',
+        'button:has-text("16:9")',
+        'button:has-text("9:16")',
+        'button:has-text("1:1")',
+        'button:has-text("2:3")',
+        'button:has-text("3:2")',
+    ),
+    "file_input": (
+        'input[type="file"][accept*="image" i]',
+        'input[type="file"]',
+    ),
+    "attach_button": (
+        'button[aria-label*="Attach" i]',
+        'button[aria-label*="Upload" i]',
+        'button[aria-label*="Add image" i]',
+        'button[aria-label*="Image" i]',
+        'button[aria-label*="上传"]',
+        'button[aria-label*="添加图片"]',
+        'button:has-text("Upload")',
+        'button:has-text("上传")',
+    ),
+    "submit_button": (
+        'button[aria-label*="Make video" i]',
+        'button[aria-label*="Generate" i]',
+        'button[aria-label*="Submit" i]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送"]',
+        'button[aria-label*="生成"]',
+        'button:has-text("Make video")',
+        'button:has-text("Generate video")',
+        'button:has-text("Generate")',
+        'button:has-text("生成视频")',
+        'button[type="submit"]',
+    ),
+    "make_video_from_image": (
+        'button:has-text("Make video")',
+        'button:has-text("Animate")',
+        'button:has-text("生成视频")',
+        'button[aria-label*="Make video" i]',
+        'button[aria-label*="Video" i]',
+    ),
+    "download_button": (
+        'button[aria-label*="Download" i]',
+        'a[aria-label*="Download" i]',
+        'a[download]',
+        'button:has-text("Download")',
+        'button:has-text("下载")',
+    ),
+}
+
+_VERIFY_KEYWORDS = (
+    "verify you are human",
+    "just a moment",
+    "checking your browser",
+    "performing security verification",
+    "complete the security check",
+    "验证您是真人",
+    "安全验证",
+)
+_LOGIN_URL_PARTS = ("/sign-in", "/signin", "/login", "accounts.x.ai", "x.com/i/flow/login")
+_LOGIN_PROMPT_KEYWORDS = (
+    "sign in to continue",
+    "log in to grok",
+    "sign in with x",
+    "continue with x",
+    "sign up to continue",
+)
+_MODERATION_OR_LIMIT_KEYWORDS = (
+    "content moderated",
+    "violates our",
+    "rate limit",
+    "reached your limit",
+    "limit reached",
+    "too many requests",
+    "upgrade to supergrok",
+    "try again later",
+    "已达上限",
+    "请求过于频繁",
+)
+_MP4_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+\.(?:mp4|webm)(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
+
+
+@dataclass
+class GrokGenerationResult:
+    ok: bool
+    output_path: str = ""
+    thumb_path: str = ""
+    source_video_url: str = ""
+    file_size: int = 0
+    video_duration: float = 0.0
+    video_width: int = 0
+    video_height: int = 0
+    error: str = ""
+    debug_snapshot: str = ""
+    account_status: str = ""  # "", "logged_in", "expired", "needs_verify"
+
+
+def load_selectors(key: str) -> tuple[str, ...]:
+    """合并 data/grok/selectors.json（可选用户覆写）与内置选择器。"""
+    defaults = _DEFAULT_SELECTORS.get(key, ())
+    override_file = grok_data_dir() / "selectors.json"
+    if not override_file.is_file():
+        return defaults
+    try:
+        raw = json.loads(override_file.read_text(encoding="utf-8"))
+        custom = raw.get(key) if isinstance(raw, dict) else None
+        if isinstance(custom, list) and custom:
+            merged: list[str] = []
+            seen: set[str] = set()
+            for item in [*custom, *defaults]:
+                s = str(item or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    merged.append(s)
+            return tuple(merged)
+    except Exception as exc:
+        _log.warning("读取 data/grok/selectors.json 失败（使用默认选择器）: %r", exc)
+    return defaults
+
+
+async def _notify_stage(
+    on_stage: Callable[[str], object | Awaitable[object]] | None,
+    message: str,
+) -> None:
+    if on_stage is None:
+        return
+    try:
+        res = on_stage(message)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        pass
+
+
+async def _dump_debug(page, tag: str) -> str:
+    try:
+        _DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base = _DEBUG_DIR / f"grok_{tag}_{stamp}"
+        png = str(base.with_suffix(".png"))
+        try:
+            await page.screenshot(path=png, full_page=False)
+        except Exception:
+            png = ""
+        try:
+            text = await page.locator("body").inner_text()
+        except Exception:
+            text = ""
+        try:
+            base.with_suffix(".txt").write_text(
+                f"url: {getattr(page, 'url', '')}\n\n{text[:8000]}",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return png
+    except Exception:
+        return ""
+
+
+async def _body_text_lower(page) -> str:
+    try:
+        return (await page.locator("body").inner_text() or "").lower()
+    except Exception:
+        return ""
+
+
+async def _detect_human_verification(page) -> str:
+    """检测页面是否处于 Cloudflare / Turnstile / 人机验证拦截状态（只检测，绝不自动点击/绕过）。"""
+    try:
+        for sel in (
+            'iframe[src*="challenges.cloudflare.com"]',
+            'iframe[src*="turnstile"]',
+            '#challenge-stage',
+            '.cf-turnstile',
+        ):
+            loc = page.locator(sel)
+            if await loc.count():
+                return "Cloudflare Turnstile / 安全验证"
+    except Exception:
+        pass
+    body_l = await _body_text_lower(page)
+    for kw in _VERIFY_KEYWORDS:
+        if kw in body_l:
+            return kw
+    return ""
+
+
+async def _is_logged_in(page, ctx) -> tuple[bool, str]:
+    """判断当前 Grok 页面是否已登录。"""
+    url_l = str(getattr(page, "url", "") or "").lower()
+    if any(part in url_l for part in _LOGIN_URL_PARTS):
+        return False, "当前处于登录页"
+
+    verify = await _detect_human_verification(page)
+    if verify:
+        return False, f"needs_verify:{verify}"
+
+    body_l = await _body_text_lower(page)
+    if any(kw in body_l for kw in _LOGIN_PROMPT_KEYWORDS):
+        # 有些页面底部会有宣传文案，确认是否缺少输入框再判未登录
+        has_prompt = await _has_visible_any(page, load_selectors("prompt_input"))
+        if not has_prompt:
+            return False, "页面提示需要登录 Grok 账号"
+
+    has_auth_cookie = False
+    try:
+        cookies = await ctx.cookies(["https://grok.com", "https://accounts.x.ai"])
+        for c in cookies:
+            name = str(c.get("name") or "").lower()
+            val = str(c.get("value") or "")
+            if val and (name in {"sso", "sso-rw", "x-userid"} or "session" in name or "auth" in name):
+                has_auth_cookie = True
+                break
+    except Exception:
+        pass
+
+    has_prompt = await _has_visible_any(page, load_selectors("prompt_input"))
+    if has_auth_cookie and has_prompt:
+        return True, "已登录"
+    if has_auth_cookie:
+        return True, "已检测到登录 Cookie"
+    # 检查是否有明显的「Sign in / Log in」主按钮
+    try:
+        sign_in_btn = page.locator('button:has-text("Sign in"), a:has-text("Sign in"), button:has-text("登录")').first
+        if await sign_in_btn.count() and await sign_in_btn.is_visible():
+            return False, "页面显示「Sign in / 登录」按钮，请先完成登录"
+    except Exception:
+        pass
+    if has_prompt:
+        return True, "已进入创作界面"
+    return False, "未检测到已登录的 Grok Imagine 界面"
+
+
+async def _has_visible_any(page, selectors: tuple[str, ...]) -> bool:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            for idx in range(min(await loc.count(), 5)):
+                if await loc.nth(idx).is_visible():
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+async def _wait_for_manual_verification(
+    page,
+    on_stage=None,
+    cancel_event: asyncio.Event | None = None,
+    max_wait_seconds: int = 90,
+) -> str:
+    """若触发人机验证，暂停并等待用户在可见浏览器窗口手动完成（绝不尝试绕过）。"""
+    verify = await _detect_human_verification(page)
+    if not verify:
+        return ""
+    await _notify_stage(
+        on_stage,
+        f"检测到安全验证（{verify}），请在弹出的浏览器窗口中手动完成验证…",
+    )
+    _log.warning("Grok 页面触发安全验证(%s)，等待用户手动完成（最多 %ds）", verify, max_wait_seconds)
+    deadline = asyncio.get_running_loop().time() + max_wait_seconds
+    while asyncio.get_running_loop().time() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return "任务已取消"
+        await human_wait(page, 2000)
+        verify = await _detect_human_verification(page)
+        if not verify:
+            await human_wait(page, 1200)
+            return ""
+    return f"needs_verify:页面持续停留在安全验证（{verify}），请在浏览器窗口手动通过后重试"
+
+
+async def open_grok_login_window(mgr: BrowserManager, account: dict[str, Any]) -> tuple[Any, Any]:
+    """打开有头浏览器窗口跳转到 grok.com/imagine，供用户手动登录与处理验证。"""
+    identity = build_grok_identity(account)
+    ctx = await mgr.open_headed(identity, foreground=True)
+    pages = list(getattr(ctx, "pages", ()) or ())
+    page = pages[0] if pages else await ctx.new_page()
+    try:
+        await page.goto(GROK_IMAGINE_URL, wait_until="domcontentloaded", timeout=45000)
+    except Exception as exc:
+        _log.warning("打开 grok.com/imagine 初始加载超时（窗口保持打开供手动操作）: %r", exc)
+    return ctx, page
+
+
+async def check_grok_login_status(
+    mgr: BrowserManager,
+    account: dict[str, Any],
+    *,
+    existing_ctx: Any = None,
+    close_after: bool = False,
+) -> tuple[bool, str, str]:
+    """检测账号在 grok.com 的登录状态，返回 (logged_in, status, detail)。"""
+    identity = build_grok_identity(account)
+    ctx = existing_ctx
+    opened_here = False
+    if ctx is None:
+        ctx = await mgr.open_headed(identity, foreground=False)
+        opened_here = True
+    try:
+        pages = [p for p in (getattr(ctx, "pages", ()) or ()) if not p.is_closed()]
+        page = next((p for p in pages if "grok.com" in str(getattr(p, "url", "") or "").lower()), None)
+        if page is None:
+            page = pages[0] if pages else await ctx.new_page()
+            await page.goto(GROK_IMAGINE_URL, wait_until="domcontentloaded", timeout=45000)
+            await human_wait(page, 2500)
+        ok, detail = await _is_logged_in(page, ctx)
+        if ok:
+            return True, "logged_in", detail
+        if detail.startswith("needs_verify:"):
+            return False, "needs_verify", detail.split(":", 1)[1]
+        return False, "pending", detail
+    finally:
+        if close_after and opened_here:
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+
+
+def _extract_mp4_urls_from_obj(obj: Any, found: list[str]) -> None:
+    if isinstance(obj, str):
+        for m in _MP4_URL_RE.findall(obj):
+            if m not in found:
+                found.append(m)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _extract_mp4_urls_from_obj(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _extract_mp4_urls_from_obj(v, found)
+
+
+async def _collect_dom_video_urls(page) -> list[str]:
+    """读取当前页面上所有 <video> 及 <source> 的地址。"""
+    try:
+        urls = await page.evaluate(
+            """() => {
+                const out = [];
+                for (const v of document.querySelectorAll('video')) {
+                    const candidates = [v.currentSrc, v.src];
+                    for (const s of v.querySelectorAll('source')) {
+                        candidates.push(s.src);
+                    }
+                    for (const u of candidates) {
+                        if (u && typeof u === 'string' && !out.includes(u)) {
+                            out.push(u);
+                        }
+                    }
+                }
+                return out;
+            }"""
+        )
+        return [str(u) for u in (urls or []) if u]
+    except Exception:
+        return []
+
+
+async def _try_select_video_mode(page) -> bool:
+    """尽量将 Grok Imagine 切换到 Video 生成模式。"""
+    for sel in load_selectors("video_mode_trigger"):
+        try:
+            loc = page.locator(sel)
+            for idx in range(min(await loc.count(), 6)):
+                cand = loc.nth(idx)
+                if not await cand.is_visible():
+                    continue
+                aria_sel = str(await cand.get_attribute("aria-selected") or "").lower()
+                data_state = str(await cand.get_attribute("data-state") or "").lower()
+                if aria_sel == "true" or data_state in {"active", "on", "checked"}:
+                    return True
+                await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=2500)
+                await human_wait(page, 600)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _try_apply_options(
+    page,
+    *,
+    aspect_ratio: str = "",
+    duration_seconds: int = 0,
+    resolution: str = "",
+    video_preset: str = "",
+) -> None:
+    """尽力设置画幅/时长/分辨率/预设（找不到对应控件时不阻塞主流程）。"""
+    wanted_tokens: list[str] = []
+    if aspect_ratio:
+        wanted_tokens.append(aspect_ratio)
+    if duration_seconds > 0:
+        wanted_tokens.append(f"{duration_seconds}s")
+    if resolution:
+        wanted_tokens.append(resolution)
+    if video_preset:
+        wanted_tokens.append(video_preset.capitalize())
+    if not wanted_tokens:
+        return
+
+    async def _click_token(tok: str) -> bool:
+        for sel in (
+            f'button:text-is("{tok}")',
+            f'[role="menuitem"]:has-text("{tok}")',
+            f'[role="option"]:has-text("{tok}")',
+            f'button:has-text("{tok}")',
+        ):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=2000)
+                    await human_wait(page, 350)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    remaining: list[str] = []
+    for tok in wanted_tokens:
+        if not await _click_token(tok):
+            remaining.append(tok)
+
+    if remaining:
+        if await human_click_first(page, load_selectors("settings_trigger"), timeout=2000):
+            await human_wait(page, 500)
+            for tok in remaining:
+                await _click_token(tok)
+            try:
+                await page.keyboard.press("Escape")
+                await human_wait(page, 250)
+            except Exception:
+                pass
+
+
+async def _upload_reference_image(page, image_path: str) -> bool:
+    """向 Grok Imagine 提示词栏上传参考图（优先直填 file input，失败回退 file chooser）。"""
+    resolved = str(Path(image_path).resolve())
+    for sel in load_selectors("file_input"):
+        try:
+            loc = page.locator(sel)
+            for idx in range(min(await loc.count(), 5)):
+                cand = loc.nth(idx)
+                acc = str(await cand.get_attribute("accept") or "").lower()
+                if "video" in acc and "image" not in acc:
+                    continue
+                await cand.set_input_files(resolved, timeout=10000)
+                await human_wait(page, 1500)
+                return True
+        except Exception:
+            continue
+
+    try:
+        async with page.expect_file_chooser(timeout=6000) as fc_info:
+            clicked = await human_click_first(page, load_selectors("attach_button"), timeout=3000)
+            if not clicked:
+                raise RuntimeError("未找到参考图上传按钮")
+        chooser = await fc_info.value
+        await chooser.set_files(resolved)
+        await human_wait(page, 1500)
+        return True
+    except Exception as exc:
+        _log.warning("Grok 参考图 file chooser 上传未命中: %r", exc)
+        return False
+
+
+async def _fill_prompt_and_submit(page, prompt: str) -> bool:
+    """填入提示词并提交视频生成。"""
+    prompt_sels = load_selectors("prompt_input")
+    if prompt:
+        filled = bool(await human_fill_first(page, prompt_sels, prompt, clear=True, timeout=5000))
+        if not filled:
+            # 兜底：聚焦第一个可见输入框并输入
+            for sel in prompt_sels:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.count() and await loc.is_visible():
+                        await loc.click(timeout=3000)
+                        await page.keyboard.insert_text(prompt)
+                        filled = True
+                        break
+                except Exception:
+                    continue
+        if not filled:
+            return False
+        await human_wait(page, 600)
+
+    # 优先点击明确的提交/生成按钮
+    for sel in load_selectors("submit_button"):
+        try:
+            loc = page.locator(sel)
+            for idx in range(await loc.count() - 1, -1, -1):
+                cand = loc.nth(idx)
+                if not await cand.is_visible():
+                    continue
+                aria_dis = str(await cand.get_attribute("aria-disabled") or "").lower()
+                if aria_dis == "true":
+                    continue
+                try:
+                    if not await cand.is_enabled():
+                        continue
+                except Exception:
+                    pass
+                await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=3000)
+                return True
+        except Exception:
+            continue
+
+    # 兜底回车提交
+    try:
+        await page.keyboard.press("Enter")
+        return True
+    except Exception:
+        return False
+
+
+async def _download_video_to_file(
+    page,
+    ctx,
+    video_url: str,
+    dest_path: Path,
+) -> tuple[bool, str]:
+    """3 层兜底下载生成的 MP4：下载按钮 -> ctx.request 鉴权拉取 -> 页面内 fetch/blob。"""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 方式 1：点击页面原生 Download 按钮触发浏览器下载事件
+    for sel in load_selectors("download_button"):
+        try:
+            loc = page.locator(sel)
+            for idx in range(await loc.count() - 1, -1, -1):
+                cand = loc.nth(idx)
+                if not await cand.is_visible():
+                    continue
+                try:
+                    async with page.expect_download(timeout=20000) as dl_info:
+                        await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=3000)
+                    dl = await dl_info.value
+                    await dl.save_as(str(dest_path))
+                    if dest_path.is_file() and dest_path.stat().st_size > 10_000:
+                        return True, "download_button"
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    # 方式 2：使用当前 BrowserContext 的 request（自动复用 Cookie + 代理 + UA）
+    if video_url and video_url.startswith(("http://", "https://")):
+        try:
+            resp = await ctx.request.get(
+                video_url,
+                headers={"Referer": GROK_IMAGINE_URL},
+                timeout=90000,
+            )
+            if resp.ok:
+                data = await resp.body()
+                if len(data) > 10_000:
+                    dest_path.write_bytes(data)
+                    return True, "context_request"
+        except Exception as exc:
+            _log.warning("Grok 视频 ctx.request 下载失败，尝试页面内 fetch 兜底: %r", exc)
+
+    # 方式 3：页面内 fetch（支持 blob: URL 及同源带 Cookie 地址）
+    if video_url:
+        try:
+            b64_data = await page.evaluate(
+                """async (url) => {
+                    const res = await fetch(url, { credentials: 'include' });
+                    if (!res.ok) return '';
+                    const buf = await res.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let binary = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {
+                        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }
+                    return btoa(binary);
+                }""",
+                video_url,
+            )
+            if b64_data:
+                raw = base64.b64decode(b64_data)
+                if len(raw) > 10_000:
+                    dest_path.write_bytes(raw)
+                    return True, "page_fetch"
+        except Exception as exc:
+            _log.warning("Grok 视频页面内 fetch 下载失败: %r", exc)
+
+    return False, "所有下载方式均未获取到有效视频文件"
+
+
+def _probe_and_thumbnail(video_path: Path, thumb_path: Path) -> tuple[float, int, int, str]:
+    """使用系统 ffprobe/ffmpeg 提取时长、分辨率和封面图（环境缺失时优雅降级）。"""
+    duration, width, height = 0.0, 0, 0
+    saved_thumb = ""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe, "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height:format=duration",
+                    "-of", "json",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                info = json.loads(proc.stdout)
+                streams = info.get("streams") or []
+                if streams:
+                    width = int(streams[0].get("width") or 0)
+                    height = int(streams[0].get("height") or 0)
+                fmt = info.get("format") or {}
+                duration = float(fmt.get("duration") or 0.0)
+        except Exception:
+            pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            thumb_path.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-y", "-ss", "0.5", "-i", str(video_path),
+                    "-vframes", "1", "-q:v", "3", str(thumb_path),
+                ],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0 and thumb_path.is_file() and thumb_path.stat().st_size > 1000:
+                saved_thumb = str(thumb_path.resolve())
+        except Exception:
+            pass
+
+    return duration, width, height, saved_thumb
+
+
+async def generate_grok_video(
+    mgr: BrowserManager,
+    account: dict[str, Any],
+    *,
+    job_id: int,
+    mode: str = "text_to_video",
+    prompt: str = "",
+    image_path: str = "",
+    aspect_ratio: str = "",
+    duration_seconds: int = 0,
+    resolution: str = "",
+    video_preset: str = "",
+    timeout_seconds: int = 300,
+    on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> GrokGenerationResult:
+    """在有头持久化浏览器中操作 grok.com/imagine 生成视频并自动下载 MP4 到本地。"""
+    identity = build_grok_identity(account)
+    await _notify_stage(on_stage, "正在打开 Grok 持久化浏览器…")
+    ctx = await mgr.open_headed(identity, foreground=True)
+    page = await ctx.new_page()
+
+    captured_video_urls: list[str] = []
+    existing_video_urls: set[str] = set()
+    listening_active = {"enabled": False}
+
+    async def _on_response(response):
+        if not listening_active["enabled"]:
+            return
+        try:
+            url = str(getattr(response, "url", "") or "")
+            if not url or url in existing_video_urls:
+                return
+            status = int(getattr(response, "status", 200) or 200)
+            if status >= 400:
+                return
+            headers = {str(k).lower(): str(v).lower() for k, v in (getattr(response, "headers", {}) or {}).items()}
+            ctype = headers.get("content-type", "")
+            clen = int(headers.get("content-length") or 0) if str(headers.get("content-length") or "").isdigit() else 0
+            if ctype.startswith("video/") or _MP4_URL_RE.match(url):
+                if clen == 0 or clen >= 20_000:
+                    if url not in captured_video_urls:
+                        captured_video_urls.append(url)
+                return
+            if "json" in ctype and ("grok.com" in url or "x.ai" in url):
+                if any(k in url.lower() for k in ("imagine", "video", "media", "post", "asset", "generate")):
+                    try:
+                        payload = await response.json()
+                        found: list[str] = []
+                        _extract_mp4_urls_from_obj(payload, found)
+                        for u in found:
+                            if u not in existing_video_urls and u not in captured_video_urls:
+                                captured_video_urls.append(u)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
+    try:
+        await _notify_stage(on_stage, "正在打开 grok.com/imagine…")
+        await page.goto(GROK_IMAGINE_URL, wait_until="domcontentloaded", timeout=45000)
+        await human_wait(page, 3000)
+
+        verify_err = await _wait_for_manual_verification(
+            page, on_stage=on_stage, cancel_event=cancel_event, max_wait_seconds=90
+        )
+        if verify_err:
+            snap = await _dump_debug(page, f"verify_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                error=verify_err,
+                debug_snapshot=snap,
+                account_status="needs_verify" if verify_err.startswith("needs_verify:") else "",
+            )
+
+        logged_in, login_detail = await _is_logged_in(page, ctx)
+        if not logged_in:
+            snap = await _dump_debug(page, f"loggedout_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                error=f"logged_out:Grok 账号未登录（{login_detail}），请先点击「打开浏览器登录」完成登录",
+                debug_snapshot=snap,
+                account_status="expired",
+            )
+
+        # 记录提交前页面上已有的历史视频 URL，避免误下载旧作品
+        for u in await _collect_dom_video_urls(page):
+            existing_video_urls.add(u)
+
+        await _notify_stage(on_stage, "正在切换到视频模式并配置参数…")
+        await _try_select_video_mode(page)
+        await _try_apply_options(
+            page,
+            aspect_ratio=aspect_ratio,
+            duration_seconds=duration_seconds,
+            resolution=resolution,
+            video_preset=video_preset,
+        )
+
+        if image_path:
+            await _notify_stage(on_stage, "正在上传参考图到 Grok Imagine…")
+            if not await _upload_reference_image(page, image_path):
+                snap = await _dump_debug(page, f"upload_img_{job_id}")
+                return GrokGenerationResult(
+                    ok=False,
+                    error="未找到 Grok Imagine 参考图上传控件，请检查页面是否改版（已保存诊断快照）",
+                    debug_snapshot=snap,
+                    account_status="logged_in",
+                )
+
+        # 提交前开启网络监听
+        listening_active["enabled"] = True
+        await _notify_stage(on_stage, "正在填写提示词并提交视频生成…")
+        if not await _fill_prompt_and_submit(page, prompt):
+            snap = await _dump_debug(page, f"submit_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                error="未找到 Grok Imagine 提示词输入框或提交按钮（已保存诊断快照）",
+                debug_snapshot=snap,
+                account_status="logged_in",
+            )
+
+        await _notify_stage(on_stage, "已提交生成请求，正在等待 Grok 渲染视频…")
+        deadline = asyncio.get_running_loop().time() + max(60, int(timeout_seconds or 300))
+        clicked_make_video_after_img = False
+        chosen_video_url = ""
+        poll_round = 0
+
+        while asyncio.get_running_loop().time() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return GrokGenerationResult(ok=False, error="任务已取消", account_status="logged_in")
+
+            verify = await _detect_human_verification(page)
+            if verify:
+                verify_err = await _wait_for_manual_verification(
+                    page, on_stage=on_stage, cancel_event=cancel_event, max_wait_seconds=90
+                )
+                if verify_err:
+                    snap = await _dump_debug(page, f"verify_mid_{job_id}")
+                    return GrokGenerationResult(
+                        ok=False,
+                        error=verify_err,
+                        debug_snapshot=snap,
+                        account_status="needs_verify",
+                    )
+
+            # 1. 检查新捕获的网络视频响应
+            if captured_video_urls:
+                chosen_video_url = captured_video_urls[-1]
+                break
+
+            # 2. 检查页面新渲染出的 <video> 元素
+            for u in await _collect_dom_video_urls(page):
+                if u not in existing_video_urls:
+                    chosen_video_url = u
+                    break
+            if chosen_video_url:
+                break
+
+            # 3. 检查是否落在了图片预览阶段，需要再点一次「Make video / Animate」
+            if not clicked_make_video_after_img and poll_round >= 3:
+                if await human_click_first(page, load_selectors("make_video_from_image"), timeout=1000):
+                    clicked_make_video_after_img = True
+                    await _notify_stage(on_stage, "已点击「Make video」触发图生视频渲染…")
+
+            # 4. 检查风控/限额/审核提示
+            body_l = await _body_text_lower(page)
+            for kw in _MODERATION_OR_LIMIT_KEYWORDS:
+                if kw in body_l:
+                    snap = await _dump_debug(page, f"rejected_{job_id}")
+                    return GrokGenerationResult(
+                        ok=False,
+                        error=f"Grok 页面提示生成受限或被拦截（命中：{kw}），请检查账号额度或提示词",
+                        debug_snapshot=snap,
+                        account_status="logged_in",
+                    )
+
+            # 汇报进度百分比（若页面有显示）
+            m_pct = re.search(r"\b(\d{1,2}|100)%", body_l)
+            if m_pct and poll_round % 2 == 0:
+                await _notify_stage(on_stage, f"Grok 正在生成视频（约 {m_pct.group(1)}%）…")
+
+            poll_round += 1
+            await human_wait(page, 2500)
+
+        if not chosen_video_url:
+            snap = await _dump_debug(page, f"timeout_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                error=f"等待 Grok 生成视频超时（已等待 {timeout_seconds} 秒），已保存 data/debug 诊断快照",
+                debug_snapshot=snap,
+                account_status="logged_in",
+            )
+
+        # 稍作等待，确保视频流与下载按钮稳定就绪
+        await human_wait(page, 1800)
+        await _notify_stage(on_stage, "视频已生成，正在下载 MP4 到本地…")
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        job_dir = grok_media_dir() / f"job_{job_id}"
+        dest_mp4 = (job_dir / f"grok_{job_id}_{stamp}.mp4").resolve()
+        thumb_jpg = (job_dir / f"grok_{job_id}_{stamp}.jpg").resolve()
+
+        dl_ok, dl_method = await _download_video_to_file(page, ctx, chosen_video_url, dest_mp4)
+        if not dl_ok or not dest_mp4.is_file():
+            snap = await _dump_debug(page, f"download_{job_id}")
+            return GrokGenerationResult(
+                ok=False,
+                source_video_url=chosen_video_url,
+                error=f"已检测到生成视频，但下载到本地失败（{dl_method}）",
+                debug_snapshot=snap,
+                account_status="logged_in",
+            )
+
+        file_size = dest_mp4.stat().st_size
+        duration, width, height, saved_thumb = await asyncio.to_thread(
+            _probe_and_thumbnail, dest_mp4, thumb_jpg
+        )
+        await _notify_stage(on_stage, f"视频已保存（{file_size / (1024 * 1024):.1f} MB，方式：{dl_method}）")
+        return GrokGenerationResult(
+            ok=True,
+            output_path=str(dest_mp4),
+            thumb_path=saved_thumb,
+            source_video_url=chosen_video_url,
+            file_size=file_size,
+            video_duration=duration,
+            video_width=width,
+            video_height=height,
+            account_status="logged_in",
+        )
+    except asyncio.CancelledError:
+        return GrokGenerationResult(ok=False, error="任务已取消", account_status="logged_in")
+    except Exception as exc:
+        snap = await _dump_debug(page, f"exception_{job_id}")
+        return GrokGenerationResult(
+            ok=False,
+            error=f"Grok 生成视频异常: {exc!r}",
+            debug_snapshot=snap,
+        )
+    finally:
+        try:
+            page.remove_listener("response", _on_response)
+        except Exception:
+            pass
+        try:
+            await page.close()
+        except Exception:
+            pass
