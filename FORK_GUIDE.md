@@ -40,6 +40,8 @@
 | 快手发布增强 | `app/platforms/kuaishou/publish_patch.py`、`app/platforms/kuaishou/__init__.py` | `publish.py` **0 行改动**；`__init__.py` 末尾追加 1 行导入 | 自定义封面稳健上传、500 字描述/话题预算与超限重试、引导弹窗关闭、微应用加载失败自动刷新 |
 | AI 视频/图片生成（Grok / Muse / Gemini） | `app/grok/*`、`app/api/__init__.py` | 上游前端/模型/浏览器管理器 **0 行改动**；`app/api/__init__.py` 末尾追加 2 行插件挂载 | 统一 AI 视频生成工作台（`/ai-video`，兼容 `/grok`），支持 Grok (`grok.com`) 与 Muse (`muse.ai`) 复用现有账号 Profile 或独立 Profile、文生/图生视频、批量队列自动下载 MP4、一键发送至多平台发布与视频二创工坊、CLI 与独立 MCP Server。新增 Gemini (`gemini.google.com`) 引擎（`app/grok/gemini_automation.py`）：文生图/图生图（Create images）与文生视频/图生视频（Veo，Create videos），选择器热覆写 `data/grok/gemini_selectors.json`，图片产物可发送至图文发布 |
 | 今日头条发布（微头条 / 文章） | `app/toutiao/*`、`app/api/__init__.py`、`tests/test_toutiao.py` | 上游前端/模型/发布引擎 **0 行改动**；`app/api/__init__.py` 末尾追加 2 行插件挂载 | 今日头条创作者平台（`mp.toutiao.com`）微头条与头条文章发布工作台（`/toutiao`），支持多头条号独立或复用 Profile、Markdown 转头条富文本、多图配图与自定义封面（单图/三图/无封面/自动）、原创与首发声明、草稿箱/本地草稿、定时与多号错峰群发、选择器热覆写、CLI 与独立 MCP Server |
+| 统一 CLI | `app/cli/*`、`creatorhub-cli`、`creatorhub-cli.cmd`、`tests/test_cli.py` | 独立新文件（0 冲突） | 通过本地 HTTP API 统一驱动登录（扫码 / 轮询 / Cookie 导入）、账号与账号浏览器、发布、任务队列、监控 / 关键词采集 / 内容库、运维诊断，并转发 `grok` / `toutiao` 既有 CLI |
+| 功能文档 | `docs/FEATURES.md` | 独立新文件（0 冲突） | 应用功能模块、平台能力矩阵、入口文件与关键接口梳理 |
 | 维护规范 | `FORK_GUIDE.md` | 独立新文件（0 冲突） | 本 Fork 的上游低冲突开发与同步规范 |
 
 ---

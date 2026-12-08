@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# CreatorHub 统一 CLI 启动器（Fork 扩展，独立文件，零改动上游脚本）。
+# 用法：./creatorhub-cli --help
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if [ -x ".venv/bin/python" ]; then
+  PYTHON=".venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+  PYTHON="$(command -v python)"
+else
+  echo "[creatorhub] 未找到 Python，请先运行 python creatorhub.py install" >&2
+  exit 1
+fi
+
+exec "$PYTHON" -m app.cli "$@"
