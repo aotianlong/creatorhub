@@ -26,9 +26,11 @@ from patchright.async_api import BrowserContext, async_playwright
 _log = logging.getLogger("creatorhub.browser.manager")
 
 from ..windowing import (CHROMIUM_WINDOW_CLASSES, bring_window_to_front,
-                         capture_window_snapshot)
+                         capture_window_snapshot, send_window_to_back)
+from .bitbrowser import BitBrowserCdpBackend, BitBrowserError
 from .backends import (
     ACCOUNT_BROWSER_BACKENDS,
+    BITBROWSER_BACKEND,
     DEFAULT_BACKEND,
     FINGERPRINT_CHROMIUM_BACKEND,
     LOCAL_BACKEND,
@@ -40,9 +42,11 @@ from .identity import (
     build_user_agent_for_traits,
     fingerprint_script,
     resolve_effective_fingerprint_traits,
+    webrtc_disable_script,
 )
 from .cdp import (CdpLaunchError, CdpProfileConflictError, CdpProxyError,
-                  CdpProxyAuthController, XhsCdpBackend, profile_is_locked)
+                  CdpProxyAuthController, XhsCdpBackend, profile_is_locked,
+                  sync_profile_webrtc_preferences)
 from .proxy import (HttpProxyAuthRelay, ProxyConfigError, ProxyPlan,
                     Socks5AuthRelay, try_proxy_plan)
 from .storage_state import capture_context_storage_state
@@ -50,7 +54,7 @@ from .xhs_interaction import XhsInteractionPolicy, XhsVisibleActionGate
 
 _PROXY_WEBRTC_ARGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--enforce-webrtc-ip-permission-check",
 ]
 
 # Unprefixed www.rednote.com/explore & /login 302-redirect via EdgeOne to
@@ -124,6 +128,145 @@ _ENVIRONMENT_CHECK_MARKER = "environment-check.json"
 
 class BrowserProfileConflictError(RuntimeError):
     """账号 Profile 已被另一个 CreatorHub 进程占用。"""
+
+
+def is_browser_launch_closed_error(exc: Exception) -> bool:
+    """Return True when Playwright/Patchright reports an immediate browser launch crash/exit."""
+    name = type(exc).__name__
+    lower = str(exc or "").lower()
+    if name == "TargetClosedError":
+        return True
+    return any(
+        marker in lower
+        for marker in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "launch_persistent_context",
+        )
+    )
+
+
+def _extract_browser_log_tail(raw: str) -> str:
+    """Strip verbose <launching> CLI flags and keep only the concise stderr/exit tail."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    marker = "browser logs:"
+    idx = text.lower().find(marker)
+    if idx < 0:
+        return ""
+    body = text[idx + len(marker):]
+    candidates: list[str] = []
+    priority: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if (
+            low.startswith("<launching>")
+            or low.startswith("<launched>")
+            or low.startswith("call log:")
+            or low.startswith("- launching")
+        ):
+            continue
+        cleaned = re.sub(r"^\[pid=\d+\](?:\[(?:err|out)\])?\s*", "", line).strip()
+        cleaned = re.sub(r"(https?|socks5)://[^/@\s]+@", r"\1://***@", cleaned, flags=re.IGNORECASE)
+        if not cleaned:
+            continue
+        candidates.append(cleaned)
+        if any(
+            kw in cleaned.lower()
+            for kw in (
+                "error",
+                "fatal",
+                "failed",
+                "denied",
+                "sandbox",
+                "exitcode",
+                "exit code",
+                "existing browser session",
+                "processsingleton",
+                "cannot",
+                "unable",
+            )
+        ):
+            priority.append(cleaned)
+    chosen = priority[-2:] if priority else candidates[-2:]
+    if not chosen:
+        return ""
+    merged = " | ".join(chosen)
+    return merged[:180] + ("…" if len(merged) > 180 else "")
+
+
+def format_browser_launch_error(exc: Exception) -> str:
+    """Translate raw Patchright/Chromium launch exceptions into concise, actionable Chinese hints.
+
+    Returns an empty string when *exc* is not a recognized browser launch/profile error so callers
+    can keep their own domain-specific formatting.
+    """
+    if isinstance(exc, BrowserProfileConflictError):
+        return (
+            "账号浏览器目录正被占用，请先关闭该账号已打开的浏览器窗口"
+            "（或在任务管理器结束残留的 chrome.exe）后重试。"
+        )
+    raw = str(exc or "").strip()
+    lower = raw.lower()
+    if "chrome profile is already in use" in lower or "profile 已被其他进程占用" in raw:
+        return (
+            "账号浏览器目录正被占用，请先关闭该账号已打开的浏览器窗口"
+            "（或在任务管理器结束残留的 chrome.exe）后重试。"
+        )
+    if "executable doesn't exist" in lower or "executable does not exist" in lower:
+        return "未找到可用的浏览器内核文件，请前往「浏览器内核」下载独立内核，或安装系统 Chrome 后重试。"
+    if any(
+        marker in lower
+        for marker in (
+            "page crashed",
+            "target crashed",
+            "target.targetcrashed",
+            "sigsegv",
+            "segv_accerr",
+            "aw, snap",
+        )
+    ):
+        return (
+            "浏览器标签页渲染进程意外崩溃（常见于 Fingerprint Chromium 150.0.7871.186 开启 Canvas 噪点伪装后的像素读回缺陷）："
+            "请确认已在「浏览器内核」刷新内核版本以启用自动防崩保护，或在账号「设备指纹配置 → 高级设置」中将 Canvas 设为关闭，"
+            "也可切换至 148 内核或系统 Chrome。"
+        )
+    if not is_browser_launch_closed_error(exc):
+        return ""
+
+    tail = _extract_browser_log_tail(raw)
+    tail_low = tail.lower()
+    # 仅基于去除 <launching> 命令行后的实际错误输出分类，避免被启动参数里的关键字误伤
+    header = raw.split("Browser logs:", 1)[0].lower()
+    diag_text = f"{header}\n{tail_low}"
+
+    if any(k in diag_text for k in ("existing browser session", "processsingleton", "正在现有的浏览器会话中打开")):
+        summary = (
+            "系统 Chrome 将启动请求转发给了已有会话并立即退出：请先在任务管理器彻底结束所有 chrome.exe 进程"
+            "（或检查本机是否被组策略固定了 UserDataDir），也可以直接切到顶部「浏览器内核」改用独立开源内核。"
+        )
+    elif any(k in diag_text for k in ("sandbox", "appcontainer", "0xc0000022", "access is denied", "permission denied")):
+        summary = (
+            "浏览器沙箱或目录权限初始化失败（常见于 Administrator 账号、用户目录 Chrome 或杀软拦截）："
+            "请将 CreatorHub 加入杀软白名单、避免以管理员兼容模式运行 Chrome，或在顶部「浏览器内核」改用独立开源内核。"
+        )
+    elif any(k in diag_text for k in ("gpu_process", "directcomposition", "vulkan", "d3d11")):
+        summary = (
+            "浏览器图形渲染初始化失败（常见于云服务器、远程桌面或显卡驱动异常）："
+            "建议切到顶部「浏览器内核」下载并使用独立开源内核。"
+        )
+    else:
+        summary = (
+            "浏览器刚启动就意外关闭（常见原因：杀毒软件拦截、系统 Chrome 残留进程或半更新状态、"
+            "或 Administrator/云服务器权限受限）。建议：① 结束任务管理器中残留的 chrome.exe 并将本软件加入杀软白名单；"
+            "② 切到顶部「浏览器内核」下载并使用独立开源内核。"
+        )
+
+    if tail:
+        return f"{summary}（底层日志：{tail}；完整日志可在「设置 → 日志与诊断」查看）"
+    return f"{summary}（完整日志可在「设置 → 日志与诊断」查看）"
 
 
 class _ProfileProcessLock:
@@ -281,15 +424,23 @@ class BrowserManager:
                  native_write_proxy_max_age_seconds: int = 86400,
                  browser_exit_probe_url: str = "https://ipinfo.io/json",
                  browser_backend: str = LOCAL_BACKEND,
+                 force_headed: bool = False,
                  fingerprint_chromium_path: str = "",
                  fingerprint_chromium_allow_headless: bool = False,
                  fingerprint_chromium_platform: str = "auto",
                  fingerprint_chromium_runtimes: list[dict] | None = None,
                  fingerprint_default_runtime_id: str = "",
+                 bitbrowser_api_url: str = "http://127.0.0.1:54345",
+                 bitbrowser_api_key: str = "",
+                 bitbrowser_close_on_idle: bool = True,
                  douyin_read_session_callback=None):
         self.default_ua = default_ua
         self.profiles_root = profiles_root
         self.max_live = max(1, max_live)
+        self.force_headed = bool(force_headed)
+        self.bitbrowser_api_url = str(bitbrowser_api_url or "http://127.0.0.1:54345").strip().rstrip("/")
+        self.bitbrowser_api_key = str(bitbrowser_api_key or "").strip()
+        self.bitbrowser_close_on_idle = bool(bitbrowser_close_on_idle)
         self._native_ua_callback = native_ua_callback
         self._douyin_read_session_callback = douyin_read_session_callback
         # ``playwright`` 是 1.61 以前配置文件使用的后端名；读取时平滑
@@ -361,6 +512,8 @@ class BrowserManager:
         self._startup_pages: Dict[Any, tuple] = {}
         self._douyin_api_observers: Dict[Any, tuple] = {}
         self._cdp_sessions: Dict[Any, Any] = {}
+        self._bitbrowser_sessions: Dict[Any, Any] = {}
+        self._external_preexisting_pages: Dict[Any, tuple] = {}
         self._backend_by_key: Dict[Any, str] = {}
         self._headless_by_key: Dict[Any, bool] = {}
         self._background_headed_keys: set[Any] = set()
@@ -372,6 +525,7 @@ class BrowserManager:
         self._proxy_relays: Dict[Any, HttpProxyAuthRelay | Socks5AuthRelay] = {}
         self._profile_process_locks: Dict[Any, _ProfileProcessLock] = {}
         self._cdp_backend = None
+        self._bitbrowser_backend: BitBrowserCdpBackend | None = None
         self.xhs_interaction = XhsInteractionPolicy()
         self._xhs_visible_gate = XhsVisibleActionGate()
         self._xhs_page_locks: Dict[Any, asyncio.Lock] = {}
@@ -383,6 +537,22 @@ class BrowserManager:
         # 优先使用机器上安装的稳定版 Chrome；没有时回退到 Patchright
         # 附带的 Chrome for Testing。登录窗口因此更接近用户日常浏览器环境。
         self._browser_channel: Optional[str] = None
+        # Windows 某些 Administrator / 权限受限主机在开启沙箱时会瞬间闪退；
+        # 一旦触发降级重试并成功，本进程后续启动自动跳过沙箱避免反复崩溃。
+        self._win_sandbox_disabled: bool = False
+
+    def configure_bitbrowser(
+            self, *, api_url: str, api_key: str = "",
+            close_on_idle: bool = True) -> None:
+        self.bitbrowser_api_url = str(api_url or "http://127.0.0.1:54345").strip().rstrip("/")
+        self.bitbrowser_api_key = str(api_key or "").strip()
+        self.bitbrowser_close_on_idle = bool(close_on_idle)
+        if self._bitbrowser_backend is not None:
+            self._bitbrowser_backend.configure(
+                api_url=self.bitbrowser_api_url,
+                api_key=self.bitbrowser_api_key,
+                close_on_idle=self.bitbrowser_close_on_idle,
+            )
 
     def register_fingerprint_runtime(
             self, runtime_id: str, executable_path: str, *,
@@ -391,14 +561,17 @@ class BrowserManager:
         runtime_id = str(runtime_id or "").strip()
         if not runtime_id:
             raise ValueError("runtime_id 不能为空")
-        self._fingerprint_backends[runtime_id] = FingerprintChromiumBackend(
+        backend = FingerprintChromiumBackend(
             executable_path,
             allow_headless=allow_headless,
             platform=platform,
             runtime_id=runtime_id,
             version=version,
-            label=(label or f"Fingerprint Chromium {version or runtime_id}"),
+            label=label,
         )
+        if not str(label or "").strip():
+            backend.label = f"Fingerprint Chromium {backend.version or runtime_id}"
+        self._fingerprint_backends[runtime_id] = backend
         self._fingerprint_runtime_enabled[runtime_id] = bool(enabled)
         if enabled and not self.default_fingerprint_runtime_id:
             self.default_fingerprint_runtime_id = runtime_id
@@ -502,6 +675,7 @@ class BrowserManager:
         return self._context_signature(
             identity, effective, runtime_id,
             self.proxy_signature(identity.proxy),
+            runtime_version=self._runtime_version_for(effective, runtime_id),
         )
 
     def _environment_check_marker_path(self, identity: Identity) -> Path:
@@ -520,7 +694,7 @@ class BrowserManager:
         next visible user session show the diagnostic page again.
         """
         effective = self.effective_browser_backend(identity)
-        enabled = effective == FINGERPRINT_CHROMIUM_BACKEND
+        enabled = effective in {FINGERPRINT_CHROMIUM_BACKEND, BITBROWSER_BACKEND}
         base: Dict[str, Any] = {
             "enabled": enabled,
             "provider": "environment-check",
@@ -530,6 +704,9 @@ class BrowserManager:
             "reason": "not_fingerprint_environment" if not enabled else "",
         }
         if not enabled:
+            return base
+        if effective == BITBROWSER_BACKEND:
+            base["reason"] = "manual_only"
             return base
         marker_path = self._environment_check_marker_path(identity)
         marker: Dict[str, Any] = {}
@@ -607,6 +784,12 @@ class BrowserManager:
         self._chrome_major = await self._detect_chrome_major()
         self._cdp_backend = XhsCdpBackend(
             self._pw, self.profiles_root)
+        self._bitbrowser_backend = BitBrowserCdpBackend(
+            self._pw,
+            api_url=self.bitbrowser_api_url,
+            api_key=self.bitbrowser_api_key,
+            close_on_idle=self.bitbrowser_close_on_idle,
+        )
 
     async def _detect_chrome_major(self) -> Optional[int]:
         """选择可用浏览器并探测其 Chromium 大版本。
@@ -657,15 +840,20 @@ class BrowserManager:
         backend = self._backend_by_key.get(identity.key)
         if backend is None:
             effective = self.effective_browser_backend(identity)
-            if effective == FINGERPRINT_CHROMIUM_BACKEND:
+            if effective == BITBROWSER_BACKEND:
+                backend = BITBROWSER_BACKEND
+            elif effective == FINGERPRINT_CHROMIUM_BACKEND:
                 backend = FINGERPRINT_CHROMIUM_BACKEND
             else:
                 backend = "cdp" if self._uses_xhs_cdp(identity) else "patchright"
         is_cdp = backend == "cdp"
+        is_bitbrowser = backend == BITBROWSER_BACKEND
         is_fingerprint = backend == FINGERPRINT_CHROMIUM_BACKEND
         runtime_id = ""
         runtime_version = ""
         runtime_label = ""
+        external_profile_id = str(getattr(identity, "external_profile_id", "") or "").strip()
+        external_profile_name = str(getattr(identity, "external_profile_name", "") or "").strip()
         fingerprint_backend = self._fingerprint_backend
         if is_fingerprint:
             runtime_id = self._runtime_by_key.get(
@@ -687,39 +875,58 @@ class BrowserManager:
             r"(https?|socks5)://[^/@\s]+@", r"\1://***@",
             fallback_reason, flags=re.IGNORECASE)
         fallback = bool(fallback_reason)
+        bitbrowser_label = (
+            f"比特浏览器 · {external_profile_name or external_profile_id}"
+            if (external_profile_name or external_profile_id)
+            else "比特浏览器"
+        )
         backend_label = (
-            "系统 Chrome · CDP" if is_cdp
+            bitbrowser_label if is_bitbrowser
+            else "系统 Chrome · CDP" if is_cdp
             else runtime_label if is_fingerprint
             else "Patchright Chromium · 回退" if fallback
             else "Patchright Chromium"
         )
         snapshot = {
             "browser": (
-                "chrome" if is_cdp
+                "bitbrowser" if is_bitbrowser
+                else "chrome" if is_cdp
                 else "fingerprint-chromium" if is_fingerprint
                 else (self._browser_channel or "chromium")
             ),
             "chrome_major": (
-                int(runtime_version.split(".", 1)[0])
+                None if is_bitbrowser
+                else int(runtime_version.split(".", 1)[0])
                 if is_fingerprint and runtime_version.split(".", 1)[0].isdigit()
                 else None if is_fingerprint else self._chrome_major),
             "headless": (
-                False if is_cdp
+                False if (is_cdp or is_bitbrowser or self.force_headed)
                 else bool(headless and fingerprint_backend.allow_headless)
                 if is_fingerprint else bool(headless)
             ),
             "identity_mode": identity.identity_mode,
-            "profile_dir": (str(self._runtime_profile_dir(identity, runtime_id))
-                            if is_fingerprint else identity.profile_dir),
-            "has_proxy": bool(str(identity.proxy or "").strip()),
+            "profile_dir": (
+                "" if is_bitbrowser
+                else str(self._runtime_profile_dir(identity, runtime_id))
+                if is_fingerprint else identity.profile_dir),
+            "has_proxy": True if is_bitbrowser else bool(str(identity.proxy or "").strip()),
+            "external_managed": is_bitbrowser,
             "backend": backend,
             "backend_label": backend_label,
             "fallback": fallback,
             "fallback_reason": fallback_reason,
         }
         if is_fingerprint:
+            compat = fingerprint_backend.compat_profile
             snapshot["runtime_id"] = runtime_id
             snapshot["runtime_version"] = runtime_version
+            snapshot["compat_auto_disable_spoofing"] = list(
+                compat["auto_disable_spoofing"])
+            snapshot["compat_note"] = str(compat["note"] or "")
+            snapshot["compat_warnings"] = list(compat["warnings"])
+        if is_bitbrowser:
+            snapshot["external_profile_id"] = external_profile_id
+            snapshot["external_profile_name"] = external_profile_name
         return snapshot
 
     def _sec_ch_ua_headers(self, ua: str) -> Optional[Dict[str, str]]:
@@ -856,7 +1063,8 @@ class BrowserManager:
 
     def backend_status(
             self, requested: str = DEFAULT_BACKEND,
-            runtime_id: str = "") -> Dict[str, Any]:
+            runtime_id: str = "",
+            external_profile_id: str = "") -> Dict[str, Any]:
         value = str(requested or DEFAULT_BACKEND).strip().lower()
         if value not in ACCOUNT_BROWSER_BACKENDS:
             return {
@@ -875,6 +1083,14 @@ class BrowserManager:
             )
         else:
             name = value
+        if name == BITBROWSER_BACKEND:
+            configured = bool(self.bitbrowser_api_url)
+            return {
+                "name": BITBROWSER_BACKEND,
+                "external_profile_id": str(external_profile_id or "").strip(),
+                "available": configured,
+                "detail": "" if configured else "请先配置比特浏览器 Local API 地址",
+            }
         if name == FINGERPRINT_CHROMIUM_BACKEND:
             selected_id = str(runtime_id or self.default_fingerprint_runtime_id).strip()
             backend = self._fingerprint_backends.get(selected_id)
@@ -898,6 +1114,7 @@ class BrowserManager:
         rows = []
         for runtime_id, backend in self._fingerprint_backends.items():
             enabled = self._fingerprint_runtime_enabled.get(runtime_id, False)
+            compat = backend.compat_profile
             rows.append({
                 "runtime_id": runtime_id,
                 "name": backend.label,
@@ -909,6 +1126,10 @@ class BrowserManager:
                 "available": bool(enabled and backend.available),
                 "detail": ("内核运行时已停用" if not enabled
                            else backend.unavailable_reason),
+                "compat_auto_disable_spoofing": list(
+                    compat["auto_disable_spoofing"]),
+                "compat_note": str(compat["note"] or ""),
+                "compat_warnings": list(compat["warnings"]),
             })
         return rows
 
@@ -930,9 +1151,20 @@ class BrowserManager:
                     "detail": self.backend_status(
                         FINGERPRINT_CHROMIUM_BACKEND)["detail"],
                 },
+                {
+                    "name": BITBROWSER_BACKEND,
+                    "label": "比特浏览器（指纹浏览器）",
+                    "available": bool(self.bitbrowser_api_url),
+                    "detail": "" if self.bitbrowser_api_url else "请先配置比特浏览器 Local API",
+                },
             ],
             "default_runtime_id": self.default_fingerprint_runtime_id,
             "runtimes": self.fingerprint_runtime_catalog(),
+            "bitbrowser": {
+                "api_url": self.bitbrowser_api_url,
+                "api_key_set": bool(self.bitbrowser_api_key),
+                "close_on_idle": self.bitbrowser_close_on_idle,
+            },
         }
 
     def anon_identity(self, *, proxy: str = "", platform: str = "") -> Identity:
@@ -989,10 +1221,19 @@ class BrowserManager:
         plan = try_proxy_plan(proxy)
         return plan.signature if plan else "direct"
 
+    def _runtime_version_for(self, effective_backend: str, runtime_id: str) -> str:
+        if effective_backend != FINGERPRINT_CHROMIUM_BACKEND:
+            return ""
+        backend = self._fingerprint_backends.get(runtime_id)
+        if backend is None:
+            return ""
+        return str(backend.version or "")
+
     @classmethod
     def _context_signature(
             cls, identity: Identity, effective_backend: str,
-            runtime_id: str, proxy_signature: str) -> str:
+            runtime_id: str, proxy_signature: str, *,
+            runtime_version: str = "") -> str:
         """Hash every setting that defines an account browser environment.
 
         The in-memory context cache is keyed by the database account id for
@@ -1010,6 +1251,8 @@ class BrowserManager:
                 profile_dir.expanduser().resolve())),
             "backend": effective_backend,
             "runtime_id": runtime_id,
+            "runtime_version": runtime_version,
+            "external_profile_id": str(getattr(identity, "external_profile_id", "") or ""),
             "proxy": proxy_signature,
             "identity_mode": identity.identity_mode,
             "ua": identity.ua,
@@ -1154,6 +1397,10 @@ class BrowserManager:
         # Gate tests and queued task projections may pass a lightweight account
         # view, so resolving the backend must not require full profile fields.
         effective_backend = self.effective_browser_backend(account)
+        if effective_backend == BITBROWSER_BACKEND:
+            if not str(getattr(account, "external_profile_id", "") or "").strip():
+                return "write_env_blocked:比特浏览器账号尚未绑定窗口 ID"
+            return ""
         fingerprint_status = self.backend_status(
             effective_backend,
             str(getattr(account, "browser_runtime_id", "") or ""))
@@ -1223,6 +1470,8 @@ class BrowserManager:
         was_empty = not any(p.name != ".browser.lock" for p in pdir.iterdir())
         if fingerprint_backend is not None and was_empty:
             self._seed_fingerprint_profile_preferences(pdir)
+        webrtc_mode = str(getattr(identity, "fp_webrtc_mode", "conceal") or "conceal").strip().lower()
+        sync_profile_webrtc_preferences(pdir, webrtc_mode)
         self._acquire_profile_lock(identity, pdir)
         ua = self._normalize_ua(identity.ua or self.default_ua)
         fingerprint_plan = None
@@ -1234,12 +1483,15 @@ class BrowserManager:
                 self._release_profile_lock(identity.key)
                 raise
             headless = fingerprint_plan.headless
+        if self.force_headed:
+            headless = False
         kwargs: Dict[str, Any] = dict(
             user_data_dir=str(pdir), headless=headless,
         )
-        # Patchright 默认会添加 --no-sandbox。Windows 的 Chrome 可以正常
-        # 使用沙箱，新旧账号都显式开启，避免安全警告和不必要的启动差异。
-        if os.name == "nt":
+        # Patchright 默认会添加 --no-sandbox。Windows 的 Chrome 通常可以正常
+        # 使用沙箱，优先显式开启；若主机因权限/Administrator 环境导致沙箱闪退，
+        # 下方捕获异常后自动关闭沙箱回退重试并缓存该主机状态。
+        if os.name == "nt" and not self._win_sandbox_disabled:
             kwargs["chromium_sandbox"] = True
         ignore_default_args: List[str] = []
         if fingerprint_plan is not None:
@@ -1260,7 +1512,10 @@ class BrowserManager:
             and fingerprint_plan is None
         )
         if legacy:
-            legacy_args = list(_LEGACY_ARGS)
+            legacy_args = [
+                item for item in _LEGACY_ARGS
+                if webrtc_mode != "allow" or item not in _PROXY_WEBRTC_ARGS
+            ]
             if not str(identity.proxy or "").strip():
                 legacy_args.append("--proxy-bypass-list=channels.weixin.qq.com")
             kwargs.update(
@@ -1307,7 +1562,7 @@ class BrowserManager:
         elif not legacy:
             # native + local 账号保留 Chrome 原生硬件栈，同时严格对齐代理出口对应的时区、语言与 WebRTC 隔离。
             kwargs["no_viewport"] = True
-            native_args = list(_PROXY_WEBRTC_ARGS)
+            native_args = list(_PROXY_WEBRTC_ARGS) if webrtc_mode != "allow" else []
             if not proxy:
                 native_args.append("--proxy-bypass-list=channels.weixin.qq.com")
             loc = str(identity.locale or "").strip()
@@ -1341,33 +1596,86 @@ class BrowserManager:
                     )
         if ignore_default_args:
             kwargs["ignore_default_args"] = ignore_default_args
+        ctx = None
+        launch_exc: Exception | None = None
         try:
             ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
         except Exception as exc:
-            if relay is not None:
-                with suppress(Exception):
-                    await relay.close()
+            launch_exc = exc
             # 浏览器可能在预检查之后、真正启动之前抢先取得原生锁。此时 Chrome
             # 会把启动转发给现有会话，Patchright 抛出 TargetClosedError。将其
             # 转换为明确的 Profile 冲突，避免向上层暴露误导性的自动化错误。
             if profile_is_locked(pdir):
                 await asyncio.sleep(0.25)
                 if profile_is_locked(pdir):
+                    if relay is not None:
+                        with suppress(Exception):
+                            await relay.close()
                     self._release_profile_lock(identity.key)
                     raise BrowserProfileConflictError(
                         f"Chrome profile is already in use: {pdir}") from exc
-            self._release_profile_lock(identity.key)
-            raise
+
+            if is_browser_launch_closed_error(exc):
+                # 1) Windows 沙箱模式启动秒退兜底：关闭 chromium_sandbox（允许 --no-sandbox）重试一次
+                if os.name == "nt" and kwargs.get("chromium_sandbox") is True:
+                    _log.warning(
+                        "Windows 沙箱模式启动浏览器失败，尝试关闭沙箱回退重试 (channel=%s): %s",
+                        kwargs.get("channel") or "chromium",
+                        format_browser_launch_error(exc) or str(exc)[:220],
+                    )
+                    retry_kwargs = dict(kwargs)
+                    retry_kwargs["chromium_sandbox"] = False
+                    try:
+                        ctx = await self._pw.chromium.launch_persistent_context(**retry_kwargs)
+                    except Exception as retry_exc:
+                        launch_exc = retry_exc
+                    else:
+                        self._win_sandbox_disabled = True
+                        _log.info("Windows 关闭沙箱回退启动成功，本进程后续将自动跳过沙箱模式")
+
+                # 2) 系统 Chrome 仍启动失败时，若本机已备有内置 Patchright Chromium，则自动回退启动
+                if (
+                    ctx is None
+                    and fingerprint_plan is None
+                    and kwargs.get("channel") == "chrome"
+                    and is_browser_launch_closed_error(launch_exc or exc)
+                ):
+                    bundled_exe = getattr(self._pw.chromium, "executable_path", "")
+                    if bundled_exe and Path(bundled_exe).is_file():
+                        _log.warning(
+                            "系统 Chrome 启动失败，尝试回退到内置 Patchright Chromium: %s",
+                            format_browser_launch_error(launch_exc or exc) or str(launch_exc or exc)[:220],
+                        )
+                        fallback_kwargs = dict(kwargs)
+                        fallback_kwargs.pop("channel", None)
+                        if os.name == "nt":
+                            fallback_kwargs["chromium_sandbox"] = False
+                        try:
+                            ctx = await self._pw.chromium.launch_persistent_context(**fallback_kwargs)
+                        except Exception as fb_exc:
+                            launch_exc = fb_exc
+                        else:
+                            self._fallback_reason_by_key[identity.key] = (
+                                "系统 Chrome 启动异常，已自动回退到内置 Chromium 内核"
+                            )
+
+            if ctx is None:
+                if relay is not None:
+                    with suppress(Exception):
+                        await relay.close()
+                self._release_profile_lock(identity.key)
+                raise (launch_exc or exc)
         self._recent_storage_states.pop(identity.key, None)
         background_headed = (not headless) and (start_minimized or requested_headless)
         if background_headed:
             self._background_headed_keys.add(identity.key)
-            # 后台强制有头（如 Fingerprint Chromium 禁用无头）或显式后台重试窗口，
-            # 在连接建立后第一时间通过 CDP 最小化，避免完成 UA/Cookie 初始化期间一直弹在前台。
-            init_pages = list(getattr(ctx, "pages", ()) or ())
-            if init_pages:
-                with suppress(Exception):
-                    await self._set_chromium_window_state(ctx, init_pages[0], "minimized")
+            # 对小红书/海外小红书避免 minimize（会导致 document.visibilityState === "hidden"），
+            # 改由调用方通过置底（HWND_BOTTOM）保持 normal 视口不抢焦点；其他平台保持原行为。
+            if identity.platform not in {"xhs", "rednote"}:
+                init_pages = list(getattr(ctx, "pages", ()) or ())
+                if init_pages:
+                    with suppress(Exception):
+                        await self._set_chromium_window_state(ctx, init_pages[0], "minimized")
         else:
             self._background_headed_keys.discard(identity.key)
         if relay is not None:
@@ -1394,6 +1702,11 @@ class BrowserManager:
             try:
                 await ctx.add_init_script(
                     fingerprint_script(identity.fp_seed, ua, identity.locale))
+            except Exception:
+                pass
+        if webrtc_mode == "disable":
+            try:
+                await ctx.add_init_script(webrtc_disable_script())
             except Exception:
                 pass
         # 登录态桥接:
@@ -1500,7 +1813,9 @@ class BrowserManager:
         ctx = self._contexts.pop(key, None)
         self._startup_pages.pop(key, None)
         session = self._cdp_sessions.pop(key, None)
-        self._task_pages.pop(key, None)
+        bitbrowser_session = self._bitbrowser_sessions.pop(key, None)
+        preexisting_pages = self._external_preexisting_pages.pop(key, ())
+        owned_task_page = self._task_pages.pop(key, None)
         self._last_used.pop(key, None)
         self._backend_by_key.pop(key, None)
         self._headless_by_key.pop(key, None)
@@ -1513,6 +1828,19 @@ class BrowserManager:
         try:
             if ctx is not None:
                 await self._flush_douyin_api_observer(key, ctx)
+            if bitbrowser_session is not None and self._bitbrowser_backend is not None:
+                # 若接管的是用户原本已经手动打开的比特浏览器窗口，仅关闭由本程序创建的任务页后断开连接。
+                if (
+                    not bitbrowser_session.started_by_us
+                    and owned_task_page is not None
+                    and not any(owned_task_page is p for p in preexisting_pages)
+                ):
+                    with suppress(Exception):
+                        if not owned_task_page.is_closed():
+                            await owned_task_page.close()
+                with suppress(Exception):
+                    await self._bitbrowser_backend.close(bitbrowser_session)
+                return
             if session is not None and self._cdp_backend is not None:
                 with suppress(Exception):
                     await self._cdp_backend.close(session)
@@ -1546,9 +1874,40 @@ class BrowserManager:
                 continue
 
     @staticmethod
-    async def _apply_cdp_locality_alignment(page: Any, identity: Identity) -> None:
+    def _host_matches_timezone(tz: str) -> bool:
+        """Return True when *tz* already matches the host OS local UTC offset."""
+        if not tz:
+            return True
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            now_local = datetime.now().astimezone()
+            target_now = now_local.astimezone(ZoneInfo(tz))
+            return now_local.utcoffset() == target_now.utcoffset()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _host_matches_locale(loc: str) -> bool:
+        """Return True when *loc* shares the same primary language as the host OS."""
+        if not loc:
+            return True
+        try:
+            import locale as _locale
+            sys_loc = str((_locale.getlocale() or ("",))[0] or "").replace("_", "-").lower()
+            if not sys_loc:
+                return False
+            wanted = str(loc).replace("_", "-").lower()
+            if sys_loc.startswith("chinese") and wanted.startswith("zh"):
+                return True
+            return sys_loc.split("-", 1)[0] == wanted.split("-", 1)[0]
+        except Exception:
+            return False
+
+    @classmethod
+    async def _apply_cdp_locality_alignment(cls, page: Any, identity: Identity) -> None:
         """通过引擎级 CDP Emulation 将系统 Chrome 页面时区/语言/经纬度对齐至账号代理出口地。
-        不注入任何 JS 原型补丁，也不启用 Runtime.enable。"""
+        当宿主机时区/语言已与目标一致时跳过多余覆写，减少非必要 CDP 协议特征；不注入 JS 补丁。"""
         ctx = getattr(page, "context", None)
         new_cdp = getattr(ctx, "new_cdp_session", None) if ctx is not None else None
         if not callable(new_cdp):
@@ -1556,18 +1915,23 @@ class BrowserManager:
         tz = str(getattr(identity, "timezone_id", "") or "").strip()
         loc = str(getattr(identity, "locale", "") or "").strip()
         has_geo = bool(getattr(identity, "geo_lat", 0.0) or getattr(identity, "geo_lon", 0.0))
-        if not (tz or loc or has_geo):
+        need_tz = bool(tz and not cls._host_matches_timezone(tz))
+        need_loc = bool(loc and not cls._host_matches_locale(loc))
+        need_geo = bool(
+            has_geo and str(getattr(identity, "fp_geolocation_permission", "allow")).lower() != "deny"
+        )
+        if not (need_tz or need_loc or need_geo):
             return
         cdp = None
         try:
             cdp = await new_cdp(page)
-            if tz:
+            if need_tz:
                 with suppress(Exception):
                     await cdp.send("Emulation.setTimezoneOverride", {"timezoneId": tz})
-            if loc:
+            if need_loc:
                 with suppress(Exception):
                     await cdp.send("Emulation.setLocaleOverride", {"locale": loc.replace("-", "_")})
-            if has_geo and str(getattr(identity, "fp_geolocation_permission", "allow")).lower() != "deny":
+            if need_geo:
                 geo = identity.geolocation
                 with suppress(Exception):
                     await cdp.send("Emulation.setGeolocationOverride", {
@@ -1589,6 +1953,8 @@ class BrowserManager:
             self._contexts.pop(key, None)
             self._startup_pages.pop(key, None)
             self._cdp_sessions.pop(key, None)
+            self._bitbrowser_sessions.pop(key, None)
+            self._external_preexisting_pages.pop(key, None)
             self._task_pages.pop(key, None)
             self._last_used.pop(key, None)
             self._backend_by_key.pop(key, None)
@@ -1628,6 +1994,8 @@ class BrowserManager:
                 self._startup_pages,
                 self._douyin_api_observers,
                 self._cdp_sessions,
+                self._bitbrowser_sessions,
+                self._external_preexisting_pages,
                 self._task_pages,
                 self._last_used,
                 self._backend_by_key,
@@ -1663,28 +2031,61 @@ class BrowserManager:
             plan = self._strict_proxy_plan(identity)
             proxy_signature = plan.signature if plan else "direct"
             signature = self._context_signature(
-                identity, effective_backend, runtime_id, proxy_signature)
+                identity, effective_backend, runtime_id, proxy_signature,
+                runtime_version=self._runtime_version_for(
+                    effective_backend, runtime_id),
+            )
             ctx = self._contexts.get(key)
             session = self._cdp_sessions.get(key)
+            bitbrowser_session = self._bitbrowser_sessions.get(key)
             if ctx is not None and (
                     self._proxy_signature_by_key.get(key) != signature):
                 await self._close_key_unlocked(key)
                 ctx = None
                 session = None
+                bitbrowser_session = None
             elif session is not None and not self._cdp_session_healthy(session):
                 await self._close_key_unlocked(key)
                 ctx = None
                 session = None
+            elif bitbrowser_session is not None and not self._cdp_session_healthy(bitbrowser_session):
+                await self._close_key_unlocked(key)
+                ctx = None
+                bitbrowser_session = None
             if ctx is None:
                 target_pdir = (
                     self._runtime_profile_dir(identity, runtime_id)
                     if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
                     else Path(identity.profile_dir)
                 )
-                await self._close_same_profile_aliases_unlocked(
-                    target_pdir, exclude_key=key)
+                if effective_backend != BITBROWSER_BACKEND:
+                    await self._close_same_profile_aliases_unlocked(
+                        target_pdir, exclude_key=key)
                 await self._evict_if_needed()
-                if self._uses_xhs_cdp(identity):
+                if effective_backend == BITBROWSER_BACKEND:
+                    if self._bitbrowser_backend is None:
+                        if self._pw is None:
+                            raise BitBrowserError("浏览器管理器尚未启动")
+                        self._bitbrowser_backend = BitBrowserCdpBackend(
+                            self._pw,
+                            api_url=self.bitbrowser_api_url,
+                            api_key=self.bitbrowser_api_key,
+                            close_on_idle=self.bitbrowser_close_on_idle,
+                        )
+                    bitbrowser_session = await self._bitbrowser_backend.open(identity)
+                    ctx = bitbrowser_session.context
+                    self._external_preexisting_pages[key] = tuple(
+                        p for p in (getattr(ctx, "pages", ()) or ())
+                        if not p.is_closed()
+                    )
+                    # 三不原则：不注入指纹脚本、不下发 Emulation 覆写、不用旧 DB Cookie 覆盖比特浏览器实时登录态
+                    await self._capture_context_ua(ctx, identity)
+                    if identity.platform == "rednote":
+                        await install_rednote_domain_guard(ctx)
+                    self._bitbrowser_sessions[key] = bitbrowser_session
+                    self._backend_by_key[key] = BITBROWSER_BACKEND
+                    self._headless_by_key[key] = False
+                elif self._uses_xhs_cdp(identity):
                     if self._cdp_backend is None:
                         if self._pw is None:
                             raise CdpLaunchError("浏览器管理器尚未启动")
@@ -1704,6 +2105,9 @@ class BrowserManager:
                     else:
                         ctx = session.context
                         await self._capture_context_ua(ctx, identity)
+                        if str(getattr(identity, "fp_webrtc_mode", "conceal") or "conceal").strip().lower() == "disable":
+                            with suppress(Exception):
+                                await ctx.add_init_script(webrtc_disable_script())
                         for init_pg in list(getattr(ctx, "pages", ()) or ()):
                             await self._apply_cdp_locality_alignment(init_pg, identity)
                         await self._bridge_identity_cookies(ctx, identity)
@@ -1727,7 +2131,8 @@ class BrowserManager:
                     if effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
                         self._runtime_by_key[key] = runtime_id
                 self._contexts[key] = ctx
-                self._profile_dir_by_key[key] = self._normalized_profile_dir(target_pdir)
+                if effective_backend != BITBROWSER_BACKEND:
+                    self._profile_dir_by_key[key] = self._normalized_profile_dir(target_pdir)
                 self._startup_pages[key] = tuple(
                     page for page in (getattr(ctx, "pages", ()) or ())
                     if getattr(page, "url", "") == "about:blank")
@@ -1737,10 +2142,15 @@ class BrowserManager:
                 # context_for() call misclassify the fresh context as stale and
                 # visibly close/reopen the browser once.
                 self._proxy_signature_by_key[key] = self._context_signature(
-                    identity, effective_backend, runtime_id, proxy_signature)
+                    identity, effective_backend, runtime_id, proxy_signature,
+                    runtime_version=self._runtime_version_for(
+                        effective_backend, runtime_id),
+                )
             self._last_used[key] = time.time()
             if key in self._cdp_sessions:
                 self._cdp_sessions[key].last_used = self._last_used[key]
+            if key in self._bitbrowser_sessions:
+                self._bitbrowser_sessions[key].last_used = self._last_used[key]
             return ctx
 
     async def probe_browser_exit(self, identity: Identity,
@@ -1776,13 +2186,25 @@ class BrowserManager:
 
     async def probe_fingerprint_runtime(
             self, runtime_id: str, profile_root: str | Path) -> Dict[str, Any]:
-        """Launch one registered runtime with an isolated disposable profile."""
+        """Launch one registered runtime with an isolated disposable profile.
+
+        Besides basic navigator properties, exercises 2D Canvas (``getImageData`` /
+        ``toDataURL``) and WebGL (``readPixels``) pixel readbacks so upstream
+        renderer crash/freeze regressions (such as 150.0.7871.186 canvas noise
+        SIGSEGV) are caught directly during runtime verification.
+        """
         if self._pw is None:
             raise RuntimeError("浏览器管理器尚未启动")
         runtime_id = str(runtime_id or "").strip()
         status = self.backend_status(FINGERPRINT_CHROMIUM_BACKEND, runtime_id)
         if not status["available"]:
             raise BrowserBackendUnavailableError(str(status["detail"]))
+        backend = self._fingerprint_backends.get(runtime_id)
+        compat = (
+            backend.compat_profile
+            if backend is not None
+            else {"auto_disable_spoofing": (), "note": "", "warnings": ()}
+        )
         profile = Path(profile_root) / f"probe_{runtime_id}_{time.time_ns()}"
         identity = Identity(
             account_id=None,
@@ -1798,19 +2220,82 @@ class BrowserManager:
             context = await self._launch_persistent(identity, headless=False)
             pages = list(context.pages)
             page = pages[0] if pages else await context.new_page()
-            details = await page.evaluate("""() => ({
-                userAgent: navigator.userAgent,
-                platform: navigator.platform,
-                language: navigator.language,
-                webdriver: navigator.webdriver
-            })""")
+            try:
+                details = await asyncio.wait_for(
+                    page.evaluate("""() => {
+                        let canvasOk = false;
+                        let canvasLen = 0;
+                        try {
+                            const c = document.createElement('canvas');
+                            c.width = 120; c.height = 40;
+                            const ctx = c.getContext('2d');
+                            if (ctx) {
+                                ctx.fillStyle = '#f60';
+                                ctx.fillRect(4, 4, 64, 24);
+                                ctx.fillStyle = '#069';
+                                ctx.font = '14px Arial';
+                                ctx.fillText('CreatorHub-FP', 6, 22);
+                                const img = ctx.getImageData(0, 0, 120, 40);
+                                const url = c.toDataURL();
+                                canvasLen = url ? url.length : 0;
+                                canvasOk = Boolean(img && img.data && img.data.length === 120 * 40 * 4 && canvasLen > 64);
+                            }
+                        } catch (_) {
+                            canvasOk = false;
+                        }
+                        let webglOk = null;
+                        try {
+                            const gc = document.createElement('canvas');
+                            gc.width = 8; gc.height = 8;
+                            const gl = gc.getContext('webgl2') || gc.getContext('webgl');
+                            if (gl) {
+                                gl.clearColor(0.22, 0.51, 0.77, 1.0);
+                                gl.clear(gl.COLOR_BUFFER_BIT);
+                                const buf = new Uint8Array(8 * 8 * 4);
+                                gl.readPixels(0, 0, 8, 8, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+                                webglOk = buf.length === 256;
+                            }
+                        } catch (_) {
+                            webglOk = false;
+                        }
+                        return {
+                            userAgent: navigator.userAgent,
+                            platform: navigator.platform,
+                            language: navigator.language,
+                            webdriver: navigator.webdriver,
+                            deviceMemory: navigator.deviceMemory ?? null,
+                            canvasOk,
+                            canvasLen,
+                            webglOk,
+                        };
+                    }"""),
+                    timeout=10.0,
+                )
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError(
+                    "内核启动后在 Canvas/WebGL 像素读回测试中无响应（渲染主线程卡死）；"
+                    "若为 150.0.7871.186 等受影响版本，请启用 --disable-spoofing=canvas 或回退至 148 内核。"
+                ) from exc
+            except Exception as exc:
+                hint = format_browser_launch_error(exc)
+                if hint:
+                    raise RuntimeError(hint) from exc
+                raise
             return {
                 "ok": True,
                 "runtime_id": runtime_id,
+                "version": str(backend.version or "") if backend is not None else "",
                 "user_agent": str((details or {}).get("userAgent") or ""),
                 "platform": str((details or {}).get("platform") or ""),
                 "language": str((details or {}).get("language") or ""),
                 "webdriver": (details or {}).get("webdriver"),
+                "device_memory": (details or {}).get("deviceMemory"),
+                "canvas_readback_ok": bool((details or {}).get("canvasOk")),
+                "webgl_readback_ok": (details or {}).get("webglOk"),
+                "compat_auto_disable_spoofing": list(
+                    compat["auto_disable_spoofing"]),
+                "compat_note": str(compat["note"] or ""),
+                "compat_warnings": list(compat["warnings"]),
             }
         finally:
             if context is not None:
@@ -1885,11 +2370,13 @@ class BrowserManager:
                 )
                 if page is None:
                     page = await ctx.new_page()
-        if is_bg_headed:
+        is_bitbrowser = self._backend_by_key.get(identity.key) == BITBROWSER_BACKEND
+        if is_bg_headed and not is_bitbrowser and identity.platform not in {"xhs", "rednote"}:
             with suppress(Exception):
                 await self._set_chromium_window_state(ctx, page, "minimized")
         if (
-            self.effective_browser_backend(identity) == LOCAL_BACKEND
+            not is_bitbrowser
+            and self.effective_browser_backend(identity) == LOCAL_BACKEND
             and identity.identity_mode == "native"
         ):
             await self._apply_cdp_locality_alignment(page, identity)
@@ -1913,11 +2400,18 @@ class BrowserManager:
         """Return True iff *context* is still managed and has no non-startup tabs left."""
         if context is None or self._contexts.get(key) is not context:
             return False
+        if self._backend_by_key.get(key) == BITBROWSER_BACKEND:
+            session = self._bitbrowser_sessions.get(key)
+            if session is None or not session.started_by_us:
+                return False
         startup = self._startup_pages.get(key, ())
+        preexisting = self._external_preexisting_pages.get(key, ())
         try:
             for remaining in context.pages:
                 if remaining is closing_page or remaining.is_closed():
                     continue
+                if any(remaining is ext for ext in preexisting):
+                    return False
                 if not any(remaining is initial for initial in startup):
                     return False
                 if remaining.url != "about:blank":
@@ -2046,10 +2540,14 @@ class BrowserManager:
             return candidate
 
         is_patchright = self._backend_by_key.get(identity.key) == "patchright"
+        is_bitbrowser = self._backend_by_key.get(identity.key) == BITBROWSER_BACKEND
+        preexisting = self._external_preexisting_pages.get(identity.key, ())
         if not is_patchright:
             for candidate in pages:
                 try:
                     if candidate.url != "about:blank" or candidate.is_closed():
+                        continue
+                    if is_bitbrowser and any(candidate is ext for ext in preexisting) and len(pages) > 1:
                         continue
                 except Exception:
                     continue
@@ -2144,25 +2642,27 @@ class BrowserManager:
                         if foreground else None)
             page = None
             context = None
-            restore_minimized = False
-            minimize_task = None
+            keep_background = False
             page_listeners: dict[int, tuple[Any, tuple[Any, ...]]] = {}
             context_page_listeners: tuple[Any, ...] = ()
             try:
                 previous_page = self._task_pages.get(identity.key)
+                if not foreground and snapshot is None:
+                    snapshot = capture_window_snapshot(CHROMIUM_WINDOW_CLASSES)
                 page = await self._visible_task_page(identity)
                 context = self._contexts.get(identity.key)
-                if not foreground:
-                    # A background lease must preserve a user's explicitly
-                    # opened/restored window, while a newly-created resident
-                    # browser (or one that was already minimized) must remain
-                    # minimized even if Chromium restores it during navigation.
-                    restore_minimized = previous_page is not page
-                    if not restore_minimized and context is not None:
-                        restore_minimized = (
-                            await self._chromium_window_state(context, page)
-                            == "minimized"
-                        )
+                is_bitbrowser = self._backend_by_key.get(identity.key) == BITBROWSER_BACKEND
+                if not foreground and not is_bitbrowser:
+                    # Keep newly opened background browsers in normal (non-minimized)
+                    # state tucked behind active windows so document.visibilityState
+                    # stays visible and viewport bounds remain authentic, without
+                    # 100ms CDP polling or desktop focus theft.
+                    keep_background = previous_page is not page
+                    if context is not None and (
+                        await self._chromium_window_state(context, page) == "minimized"
+                    ):
+                        await self._set_chromium_window_state(context, page, "normal")
+                        keep_background = True
                 if context is not None:
                     context_page_listeners = self._listener_snapshot(
                         context, "page")
@@ -2172,22 +2672,17 @@ class BrowserManager:
                             candidate,
                             self._listener_snapshot(candidate, "response"),
                         )
-                if restore_minimized and context is not None:
-                    # Minimize before navigation and keep enforcing the state
-                    # while the caller owns the background lease.  XHS can
-                    # restore its native window while /chat initializes, so a
-                    # one-time minimize after DOMContentLoaded is too late and
-                    # causes the login dialog to flash on the desktop.
-                    await self._set_chromium_window_state(
-                        context, page, "minimized")
-                    minimize_task = asyncio.create_task(
-                        self._hold_chromium_window_minimized(context, page))
+                if keep_background and snapshot is not None:
+                    await asyncio.to_thread(
+                        send_window_to_back, snapshot,
+                        CHROMIUM_WINDOW_CLASSES, "", 0.8)
                 if url:
                     await page.goto(
                         url, wait_until="domcontentloaded", timeout=30_000)
-                if restore_minimized and context is not None:
-                    await self._set_chromium_window_state(
-                        context, page, "minimized")
+                if keep_background and snapshot is not None:
+                    await asyncio.to_thread(
+                        send_window_to_back, snapshot,
+                        CHROMIUM_WINDOW_CLASSES, "", 0.4)
                 if foreground:
                     if context is not None and (
                         await self._chromium_window_state(context, page) == "minimized"
@@ -2205,17 +2700,6 @@ class BrowserManager:
                         CHROMIUM_WINDOW_CLASSES, title or default_title, 1.5)
                 yield page
             finally:
-                if minimize_task is not None:
-                    minimize_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await minimize_task
-                if (restore_minimized and context is not None
-                        and page is not None):
-                    # Some XHS navigations restore the native window after
-                    # DOMContentLoaded. Re-apply the original background state
-                    # when the lease ends as well.
-                    await self._set_chromium_window_state(
-                        context, page, "minimized")
                 # A resident Page must not retain one response callback closure
                 # for every scan/login. Keep listeners that predated this
                 # lease (proxy/auth hooks) and remove only task-local handlers.
@@ -2234,13 +2718,6 @@ class BrowserManager:
                             self._task_pages.pop(identity.key, None)
                         with suppress(Exception):
                             await page.close()
-
-    async def _hold_chromium_window_minimized(self, context, page) -> None:
-        """Prevent a background navigation from restoring its native window."""
-        while True:
-            await self._set_chromium_window_state(
-                context, page, "minimized")
-            await asyncio.sleep(0.1)
 
     @staticmethod
     async def _chromium_window_state(context, page) -> str:
@@ -2338,8 +2815,10 @@ class BrowserManager:
         context makes reads, account management and manual windows share the
         already-authenticated session instead of failing with a Profile conflict.
         """
+        effective_backend = self.effective_browser_backend(identity)
         reuse_resident = (
             identity.platform in {"xhs", "rednote"}
+            or effective_backend == BITBROWSER_BACKEND
             or (
                 identity.platform == "twitter"
                 and self.resident_sessions
@@ -2353,12 +2832,17 @@ class BrowserManager:
             )
             ctx = await self.context_for(identity)
             pages = list(getattr(ctx, "pages", ()) or ())
-            if minimized:
+            if minimized and effective_backend != BITBROWSER_BACKEND and identity.platform not in {"xhs", "rednote"}:
                 if pages:
                     await self._set_chromium_window_state(ctx, pages[0], "minimized")
             elif foreground:
+                self._background_headed_keys.discard(identity.key)
                 if pages:
-                    await self._set_chromium_window_state(ctx, pages[0], "normal")
+                    if await self._chromium_window_state(ctx, pages[0]) == "minimized":
+                        await self._set_chromium_window_state(ctx, pages[0], "normal")
+                    if effective_backend == BITBROWSER_BACKEND:
+                        with suppress(Exception):
+                            await pages[-1].bring_to_front()
                 if snapshot is not None:
                     await asyncio.to_thread(bring_window_to_front, snapshot,
                                             CHROMIUM_WINDOW_CLASSES, "", 1.5)
@@ -2396,7 +2880,10 @@ class BrowserManager:
             if runtime_id:
                 self._runtime_by_key[identity.key] = runtime_id
             self._proxy_signature_by_key[identity.key] = self._context_signature(
-                identity, effective_backend, runtime_id, proxy_signature)
+                identity, effective_backend, runtime_id, proxy_signature,
+                runtime_version=self._runtime_version_for(
+                    effective_backend, runtime_id),
+            )
         with suppress(Exception):
             ctx.on("close", lambda *_: self._forget_closed_context(ctx))
         if minimized:
@@ -2412,44 +2899,84 @@ class BrowserManager:
             self, ctx: BrowserContext, identity: Identity) -> bool:
         """Determine whether DB storage_state should overwrite live Profile cookies.
 
-        For X (Twitter), overwriting a healthy persistent Profile rolls back
-        server-rotated ``ct0`` / ``kdt`` / ``guest_id`` / ``__cf_bm`` cookies.
-        Only overwrite when the live Profile has no valid ``auth_token`` or
-        holds a different ``auth_token`` than the DB snapshot.
+        For X (Twitter), Xiaohongshu (XHS), and Rednote, overwriting a healthy
+        persistent Profile rolls back server-rotated anti-bot / session cookies
+        (e.g. ``ct0``/``__cf_bm`` on X, ``websectiga``/``sec_poison_id``/``acw_tc``
+        /``loadts`` on XHS). Only overwrite when the live Profile lacks a valid
+        primary session cookie or holds a different session than the DB snapshot.
         """
-        if identity.platform != "twitter":
+        platform = str(getattr(identity, "platform", "") or "").strip().lower()
+        if platform == "twitter":
+            probe_urls = ["https://x.com", "https://twitter.com"]
+            key_cookie = "auth_token"
+            prefer_domain = "x.com"
+        elif platform == "xhs":
+            probe_urls = [
+                "https://www.xiaohongshu.com",
+                "https://creator.xiaohongshu.com",
+            ]
+            key_cookie = "web_session"
+            prefer_domain = "xiaohongshu.com"
+        elif platform == "rednote":
+            probe_urls = [
+                "https://www.rednote.com",
+                "https://creator.rednote.com",
+            ]
+            key_cookie = "web_session"
+            prefer_domain = "rednote.com"
+        else:
             return True
+
         now = time.time()
         try:
-            live_cookies = await ctx.cookies(["https://x.com", "https://twitter.com"])
+            live_cookies = await ctx.cookies(probe_urls)
         except Exception:
             return False
         live_auth = ""
+        live_names: set[str] = set()
         for ck in live_cookies or ():
-            if not isinstance(ck, dict) or ck.get("name") != "auth_token":
+            if not isinstance(ck, dict):
                 continue
+            name = str(ck.get("name") or "")
             val = str(ck.get("value") or "").strip()
-            if val and not _cookie_expired(ck, now):
-                if "x.com" in str(ck.get("domain") or "").lower() or not live_auth:
-                    live_auth = val
+            if name and val and not _cookie_expired(ck, now):
+                live_names.add(name)
+            if name != key_cookie or not val or _cookie_expired(ck, now):
+                continue
+            if prefer_domain in str(ck.get("domain") or "").lower() or not live_auth:
+                live_auth = val
         if not live_auth:
             return True
         db_auth = ""
+        db_creator_needed = False
+        creator_cookie_names = {
+            "galaxy_creator_session_id",
+            "access-token-creator.xiaohongshu.com",
+            "customer-sso-sid",
+            "customerClientId",
+        }
         for raw_state in identity.bridge_states or ():
             try:
                 cookies = json.loads(raw_state or "{}").get("cookies") or ()
             except Exception:
                 continue
             for ck in cookies:
-                if not isinstance(ck, dict) or ck.get("name") != "auth_token":
+                if not isinstance(ck, dict):
                     continue
+                name = str(ck.get("name") or "")
                 val = str(ck.get("value") or "").strip()
-                if val and not _cookie_expired(ck, now):
-                    if "x.com" in str(ck.get("domain") or "").lower() or not db_auth:
+                if not val or _cookie_expired(ck, now):
+                    continue
+                if platform == "xhs" and name in creator_cookie_names:
+                    db_creator_needed = True
+                if name == key_cookie:
+                    if prefer_domain in str(ck.get("domain") or "").lower() or not db_auth:
                         db_auth = val
-            if db_auth:
-                break
         if db_auth and db_auth != live_auth:
+            return True
+        # If DB carries creator cookies missing from the live Profile, allow merge
+        # (non-overwriting is handled elsewhere; overwrite ensures creator auth is present).
+        if platform == "xhs" and db_creator_needed and not (live_names & creator_cookie_names):
             return True
         return False
 
@@ -2460,6 +2987,7 @@ class BrowserManager:
             *,
             reuse_task_page: bool = False):
         """Acquire or reuse a headed task page with locality alignment applied."""
+        is_bitbrowser = self._backend_by_key.get(identity.key) == BITBROWSER_BACKEND
         page = None
         if reuse_task_page:
             owned = self._task_pages.get(identity.key)
@@ -2473,9 +3001,12 @@ class BrowserManager:
                     self._task_pages.pop(identity.key, None)
         if page is None:
             pages = list(getattr(ctx, "pages", ()) or ())
+            preexisting = self._external_preexisting_pages.get(identity.key, ())
             for candidate in pages:
                 try:
                     if candidate.is_closed():
+                        continue
+                    if is_bitbrowser and any(candidate is ext for ext in preexisting) and len(pages) > 1:
                         continue
                     cur_url = str(getattr(candidate, "url", "") or "")
                     if cur_url == "about:blank" or (
@@ -2492,7 +3023,8 @@ class BrowserManager:
         if reuse_task_page:
             self._task_pages[identity.key] = page
         if (
-            self.effective_browser_backend(identity) == LOCAL_BACKEND
+            not is_bitbrowser
+            and self.effective_browser_backend(identity) == LOCAL_BACKEND
             and identity.identity_mode == "native"
         ):
             await self._apply_cdp_locality_alignment(page, identity)
@@ -2510,14 +3042,16 @@ class BrowserManager:
         ctx = await self.open_headed(
             identity, foreground=not minimized, minimized=minimized)
         retain = bool(keep_context) and bool(self.resident_sessions)
+        effective_backend = self.effective_browser_backend(identity)
         try:
-            should_overwrite = (
-                bool(overwrite_cookies)
-                if overwrite_cookies is not None
-                else await self._should_overwrite_bridge_cookies(ctx, identity)
-            )
-            await self._bridge_identity_cookies(
-                ctx, identity, overwrite=should_overwrite)
+            if effective_backend != BITBROWSER_BACKEND:
+                should_overwrite = (
+                    bool(overwrite_cookies)
+                    if overwrite_cookies is not None
+                    else await self._should_overwrite_bridge_cookies(ctx, identity)
+                )
+                await self._bridge_identity_cookies(
+                    ctx, identity, overwrite=should_overwrite)
             yield ctx
         finally:
             await self._cache_storage_state_before_close(identity, ctx)
@@ -2532,8 +3066,9 @@ class BrowserManager:
                     live_pages = []
                 if live_pages and self._contexts.get(identity.key) is ctx:
                     self._last_used[identity.key] = time.time()
-                    with suppress(Exception):
-                        await self._set_chromium_window_state(ctx, live_pages[0], "minimized")
+                    if effective_backend != BITBROWSER_BACKEND and identity.platform not in {"xhs", "rednote"}:
+                        with suppress(Exception):
+                            await self._set_chromium_window_state(ctx, live_pages[0], "minimized")
                     kept = True
             if not kept:
                 async with self._cv_lock:

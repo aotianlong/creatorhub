@@ -20,7 +20,7 @@ from app.engine.collection import KeywordCollector
 from app.engine.dm_automation import XhsDmAutomation
 from app.engine.downloader import Downloader
 from app.engine.monitor_helpers import _AccountCheckBusy, _WRITE_SUBMIT_PREFIX, log
-from app.models import AccountActionTask, CommentTask, CommentWatch, DanmakuWatch, DouyinAccount, KeywordCollectionJob, MonitorTarget, PublishTask
+from app.models import AccountActionTask, CommentTask, CommentWatch, ContentRecord, DanmakuWatch, DouyinAccount, KeywordCollectionContent, KeywordCollectionJob, MonitorTarget, PublishTask
 from app.operations import record_account_operation
 from app.platforms.xhs import XhsApiError
 from app.profiles import account_requires_dedicated_proxy, pick_ephemeral_proxy, resolve_pool_proxy_row
@@ -82,6 +82,8 @@ class MonitorEngine(
         self._commenting: set[int] = set()         # 正在执行的评论任务 id
         self._actioning: set[int] = set()           # 正在执行的写操作任务 id
         self._collection_tasks: dict[int, asyncio.Task] = {}  # 一次性关键词采集
+        self._content_download_tasks: dict[int, asyncio.Task] = {}  # 监控作品媒体下载协程
+        self._canceled_content_downloads: set[int] = set()          # 用户显式取消的单条监控下载 id
         self._last_acct_check = 0.0   # 启动后首轮校验，不沿用历史“正常”状态
         self._last_shipinhao_check = 0.0  # 视频号独立高频保活计时
         self._pending_account_checks: set[int] = set()
@@ -103,11 +105,27 @@ class MonitorEngine(
             0.0, float(self.cfg.engine.xhs_request_jitter or 0.0)))
         await asyncio.sleep(base * random.uniform(1.0, 1.0 + jitter))
 
-    def _xhs_browser_reads_enabled(self) -> bool:
-        return bool(
-            self.cfg.engine.xhs_read_mode == "browser"
-            and callable(getattr(self.browser, "visible_page", None))
-        )
+    def _xhs_browser_reads_enabled(self, identity_or_account=None) -> bool:
+        if not callable(getattr(self.browser, "visible_page", None)):
+            return False
+        if self.cfg.engine.xhs_read_mode == "browser":
+            return True
+        if identity_or_account is not None:
+            resolver = getattr(self.browser, "effective_browser_backend", None)
+            if callable(resolver):
+                try:
+                    if resolver(identity_or_account) == "bitbrowser":
+                        return True
+                except Exception:
+                    pass
+            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+                return True
+            if (
+                bool(getattr(self.cfg.engine, "xhs_publish_role_force_browser", True))
+                and str(getattr(identity_or_account, "account_role", "") or "").strip().lower() == "publish"
+            ):
+                return True
+        return False
 
     def _twitter_effective_read_mode(self, identity_or_account=None) -> str:
         """解析 X (Twitter) 实际读取模式；发布主号与比特浏览器账号默认走隔离浏览器，避免与裸 HTTP 混跑。"""
@@ -210,6 +228,27 @@ class MonitorEngine(
                     job.finished_at = None
                 s.add(job)
                 recovered += 1
+            # 启动时内存中无任何在跑下载协程；上次中断/崩溃遗留的 pending/downloading 下载记录
+            # 不会再有原扫描协程推进，统一回落为 skipped(仅记录)，避免任务队列永久卡死且保留作品元数据供手动重试。
+            for rec in s.exec(
+                    select(ContentRecord).where(
+                        ContentRecord.download_status.in_(("pending", "downloading"))
+                    )).all():
+                rec.download_status = "skipped"
+                rec.next_retry_at = None
+                if not str(rec.error or "").strip():
+                    rec.error = "服务重启时下载已中断，可在作品库手动重新下载"
+                s.add(rec)
+                recovered += 1
+            for col_rec in s.exec(
+                    select(KeywordCollectionContent).where(
+                        KeywordCollectionContent.download_status.in_(("pending", "downloading"))
+                    )).all():
+                col_rec.download_status = "skipped"
+                if not str(col_rec.error or "").strip():
+                    col_rec.error = "服务重启时下载已中断，可在采集结果中重新下载"
+                s.add(col_rec)
+                recovered += 1
             if recovered:
                 s.commit()
         return recovered
@@ -247,6 +286,26 @@ class MonitorEngine(
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._collection_tasks.clear()
+        dl_tasks = [
+            t for t in self._content_download_tasks.values()
+            if not t.done() and t is not asyncio.current_task()
+        ]
+        for t in dl_tasks:
+            t.cancel()
+        if dl_tasks:
+            await asyncio.gather(*dl_tasks, return_exceptions=True)
+        self._content_download_tasks.clear()
+        col_dl_map = getattr(self.keyword_collector, "_collection_download_tasks", None) or {}
+        col_dl_tasks = [
+            t for t in col_dl_map.values()
+            if not t.done() and t is not asyncio.current_task()
+        ]
+        for t in col_dl_tasks:
+            t.cancel()
+        if col_dl_tasks:
+            await asyncio.gather(*col_dl_tasks, return_exceptions=True)
+        if isinstance(col_dl_map, dict):
+            col_dl_map.clear()
         await self.dm_automation.stop()
 
     def set_dm_event_sink(self, sink) -> None:
@@ -553,15 +612,14 @@ class MonitorEngine(
     def _douyin_write_mode(self) -> str:
         """Return the selected Douyin write transport.
 
-        ``cli`` uses the official ``douyin-open-cli`` for supported comment
-        writes without opening a browser.  ``hybrid`` prefers official CLI /
-        API only for positively rejected responses.  A timeout or
-        malformed/empty successful response is non-idempotent and therefore
-        becomes an uncertain task instead of being submitted again.
+        ``hybrid`` is API-first only for a positively rejected response.  A
+        timeout or malformed/empty successful response is non-idempotent and
+        therefore becomes an uncertain task instead of being submitted again
+        through the page.
         """
         mode = str(getattr(self.cfg.engine, "douyin_write_mode", "browser")
                    or "browser").strip().lower()
-        return mode if mode in {"browser", "api", "hybrid", "cli"} else "browser"
+        return mode if mode in {"browser", "api", "hybrid"} else "browser"
 
     def _write_pause_error(self, account_id) -> str:
         """Return a persisted account write pause, clearing an expired one."""
@@ -804,13 +862,38 @@ class MonitorEngine(
             determinate = False
             pct = None
 
+        from app.services.collections import _collection_error_for_display, _collection_verify_url
+
+        raw_err = str(error or (job.error.splitlines()[-1] if job.error else "") or "")
+        needs_verify_action = bool(
+            job.account_id
+            and raw_status not in {"done", "canceled", "running"}
+            and (
+                manual_review
+                or (
+                    bool(raw_err)
+                    and self.risk._needs_manual_review(
+                        raw_err, job.blocked_signal or ""
+                    )
+                )
+            )
+        )
         action_req = None
-        if manual_review and job.account_id:
+        if needs_verify_action:
             action_req = {
                 "kind": "open_browser",
                 "label": "打开验证页",
                 "account_id": int(job.account_id),
+                "url": _collection_verify_url(job),
             }
+        display_err = (
+            _collection_error_for_display(
+                raw_err,
+                manual_review_required=manual_review,
+                has_account=bool(job.account_id),
+            )
+            if raw_err else ""
+        )
         eff_next = next_allowed_at or job.next_allowed_at
         detail = f"已采 {int(job.content_count or 0)} 作品 / {int(job.comment_count or 0)} 评论"
         if job.current_keyword:
@@ -827,7 +910,7 @@ class MonitorEngine(
             phase=hub_status,
             phase_label=str(step or job.current_step or "等待执行"),
             detail=detail,
-            error=str(error or (job.error.splitlines()[-1] if job.error else "") or "")[:400],
+            error=display_err[:400],
             determinate=determinate,
             percent=pct,
             current=it_idx if it_total else kw_done,
@@ -890,6 +973,7 @@ class MonitorEngine(
         progress_hub.unregister_cancel(f"collection:{job_id}")
         canceled_now = False
         canceled_job = None
+        settled_content_ids: list[int] = []
         with get_session() as s:
             job = s.get(KeywordCollectionJob, job_id)
             if job and job.status in {"pending", "running"}:
@@ -898,13 +982,36 @@ class MonitorEngine(
                 job.current_step = "已取消"
                 job.finished_at = job.finished_at or datetime.utcnow()
                 s.add(job)
+                for crow in s.exec(
+                        select(KeywordCollectionContent)
+                        .where(KeywordCollectionContent.job_id == job_id)
+                        .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))).all():
+                    crow.download_status = "skipped"
+                    s.add(crow)
+                    if crow.id is not None:
+                        settled_content_ids.append(crow.id)
                 s.commit()
                 self._log_collection_operation(job, "canceled", "canceled", "用户取消任务")
                 canceled_now = True
                 canceled_job = job
             elif job and job.status == "canceled":
+                for crow in s.exec(
+                        select(KeywordCollectionContent)
+                        .where(KeywordCollectionContent.job_id == job_id)
+                        .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))).all():
+                    crow.download_status = "skipped"
+                    s.add(crow)
+                    if crow.id is not None:
+                        settled_content_ids.append(crow.id)
+                if settled_content_ids:
+                    s.commit()
                 canceled_now = True
                 canceled_job = job
+        for cid in settled_content_ids:
+            if hasattr(self.keyword_collector, "cancel_collection_download"):
+                await self.keyword_collector.cancel_collection_download(cid, clear_error=False)
+            else:
+                progress_hub.remove(f"download:collection:{cid}")
         if canceled_job is not None:
             self._sync_collection_hub(canceled_job, status="canceled", step="已取消", immediate=True)
         if self._running and len(self._collection_tasks) < self._collection_concurrency():
@@ -1041,7 +1148,7 @@ class MonitorEngine(
                 job = s.get(KeywordCollectionJob, job_id)
                 if job and job.status == "pending":
                     job.current_step = (
-                        "等待人工验证（请前往风控中心解除）"
+                        "等待人工验证（请点「打开验证页」处理，或在风控中心解除）"
                         if decision.signal == "manual_review_required"
                         else "等待账号读取冷却"
                     )
@@ -1072,7 +1179,7 @@ class MonitorEngine(
                         job = s.get(KeywordCollectionJob, job_id)
                         if job and job.status == "pending":
                             job.current_step = (
-                                "等待人工验证（请前往风控中心解除）"
+                                "等待人工验证（请点「打开验证页」处理，或在风控中心解除）"
                                 if decision.signal == "manual_review_required"
                                 else "等待账号读取冷却"
                             )

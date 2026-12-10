@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlmodel import select
 
 from app import runtime as app_runtime
-from app.browser import fetch_bili_self_profile, fetch_channels_self_profile, fetch_facebook_self_profile, fetch_ig_self_profile, fetch_ks_self_profile, fetch_rednote_self_profile, fetch_self_profile, fetch_twitter_self_profile, fetch_xhs_self_profile, fetch_youtube_self_profile
+from app.browser import fetch_bili_self_profile, fetch_channels_self_profile, fetch_facebook_self_profile, fetch_ig_self_profile, fetch_ks_creator_profile, fetch_ks_self_profile, fetch_rednote_self_profile, fetch_self_profile, fetch_twitter_self_profile, fetch_xhs_creator_profile, fetch_xhs_self_profile, fetch_youtube_self_profile
 from app.browser.tiktok_fetcher import fetch_tiktok_self_profile
 from app.db import get_session
 from app.models import AccountStatSnapshot, AccountWork, DouyinAccount, FollowEdge
@@ -30,19 +30,35 @@ from app.risk import OperationKind, RiskCategory, classify_platform_error
 from app.services.session_keepalive import (
     _cookies_meaningfully_changed,
     _parse_state_dict,
+    has_required_auth_cookies,
     merge_browser_state,
     persist_refreshed_session,
 )
 from app.transport_matrix import douyin_client_environment, resolve_transport
 
 
-def _xhs_browser_reads_enabled() -> bool:
-    """Whether the configured browser implementation supports page reads."""
-    return bool(
-        app_runtime.cfg.engine.xhs_read_mode == "browser"
-        and app_runtime.browser is not None
-        and callable(getattr(app_runtime.browser, "visible_page", None))
-    )
+def _xhs_browser_reads_enabled(identity_or_account=None) -> bool:
+    """Whether XHS reads for this account should use the account browser."""
+    if app_runtime.browser is None or not callable(getattr(app_runtime.browser, "visible_page", None)):
+        return False
+    if app_runtime.cfg.engine.xhs_read_mode == "browser":
+        return True
+    if identity_or_account is not None:
+        resolver = getattr(app_runtime.browser, "effective_browser_backend", None)
+        if callable(resolver):
+            try:
+                if resolver(identity_or_account) == "bitbrowser":
+                    return True
+            except Exception:
+                pass
+        elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+            return True
+        if (
+            bool(getattr(app_runtime.cfg.engine, "xhs_publish_role_force_browser", True))
+            and str(getattr(identity_or_account, "account_role", "") or "").strip().lower() == "publish"
+        ):
+            return True
+    return False
 
 
 def _direct_request_ua(identity_or_account) -> str:
@@ -300,8 +316,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
     keepalive_note = ""
     cookie_refreshed = False
 
-    # XHS 创作者号:用创作平台「我的信息」拿资料 + 判活(www 接口对创作态拿不到)
-    if platform == "xhs" and creator_state:
+    # XHS 创作者号:非浏览器隔离模式下，用创作平台「我的信息」拿资料 + 判活；
+    # 若已启用浏览器模式或发布主号隔离，跳过裸 HTTP，统一走账号浏览器通道避免双端指纹撕裂。
+    if platform == "xhs" and creator_state and not _xhs_browser_reads_enabled(a0):
         from app.platforms.xhs import creator_profile, creator_check_with_state
         xhs_ua = _direct_request_ua(identity) if identity is not None else (a0.ua or app_runtime.cfg.engine.user_agent)
         profile_error = ""
@@ -383,26 +400,71 @@ async def _enrich_account_profile(account_id: int, state: str, *,
         if platform == "xhs":
             # Default to the account browser so profile checks keep the same
             # UA/TLS/Client-Hints/profile that created the login cookies.
-            if _xhs_browser_reads_enabled():
-                u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)
-                if u and await _sync_browser_state(
-                    "xhs", identity, state, scope="read", note="小红书浏览器登录态已同步"
-                ):
-                    cookie_refreshed = True
-                    keepalive_note = "小红书浏览器登录态已同步"
+            if _xhs_browser_reads_enabled(a0):
+                has_web_session = bool(state) and has_required_auth_cookies(
+                    "xhs", state, scope="read"
+                )
+                if not has_web_session and creator_state:
+                    u, err = await fetch_xhs_creator_profile(app_runtime.browser, identity)
+                    if u and await _sync_browser_state(
+                        "xhs", identity, state, creator_state,
+                        scope="creator", note="小红书创作者浏览器登录态已同步"
+                    ):
+                        cookie_refreshed = True
+                        keepalive_note = "小红书创作者浏览器登录态已同步"
+                else:
+                    u, err = await fetch_xhs_self_profile(app_runtime.browser, identity)
+                    if u and await _sync_browser_state(
+                        "xhs", identity, state, creator_state,
+                        scope="read", note="小红书浏览器登录态已同步"
+                    ):
+                        cookie_refreshed = True
+                        keepalive_note = "小红书浏览器登录态已同步"
             else:
                 u, err = await _xhs_profile(
                     state, proxy, detailed=detailed,
                     user_agent=_direct_request_ua(identity),
                     account_id=account_id)
         elif platform == "kuaishou":
-            u, err = await fetch_ks_self_profile(app_runtime.browser, identity)
-            if u and await _sync_browser_state(
-                "kuaishou", identity, state, creator_state,
-                scope="read", note="快手浏览器登录态已保活同步"
-            ):
-                cookie_refreshed = True
-                keepalive_note = "快手登录态已同步"
+            ks_has_read_state = bool(a0.storage_state) and has_required_auth_cookies(
+                "kuaishou", state, scope="read"
+            )
+            ks_has_creator_state = bool(creator_state) and has_required_auth_cookies(
+                "kuaishou", creator_state, scope="creator"
+            )
+            if not ks_has_read_state and ks_has_creator_state:
+                u, err = await fetch_ks_creator_profile(app_runtime.browser, identity)
+                if u:
+                    if await _sync_browser_state(
+                        "kuaishou", identity, state, creator_state,
+                        scope="creator", note="快手创作者浏览器登录态已同步"
+                    ):
+                        cookie_refreshed = True
+                        keepalive_note = "快手创作者登录态已同步（仅发布可用）"
+                    else:
+                        keepalive_note = "快手创作者登录态有效（仅发布可用；主站读取需主站扫码）"
+            else:
+                u, err = await fetch_ks_self_profile(app_runtime.browser, identity)
+                if u and await _sync_browser_state(
+                    "kuaishou", identity, state, creator_state,
+                    scope="read", note="快手浏览器登录态已保活同步"
+                ):
+                    cookie_refreshed = True
+                    keepalive_note = "快手登录态已同步"
+                elif not u and err == "logged_out" and creator_state:
+                    cu, cerr = await fetch_ks_creator_profile(app_runtime.browser, identity)
+                    if cu:
+                        u, err = cu, ""
+                        if await _sync_browser_state(
+                            "kuaishou", identity, state, creator_state,
+                            scope="creator", note="快手创作者浏览器登录态已同步"
+                        ):
+                            cookie_refreshed = True
+                            keepalive_note = "快手创作者登录态已同步（主站已过期）"
+                        else:
+                            keepalive_note = "快手创作者登录态有效（主站已过期；仅发布可用）"
+                    elif cerr:
+                        err = cerr
         elif platform == "shipinhao":
             # 视频号扫码授权后，服务端会话偶尔要数秒才在新页面中生效。
             # 单次打开被重定向到登录页不能立即把刚添加的账号判为失效。
@@ -443,7 +505,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     ):
                         cookie_refreshed = True
                         keepalive_note = "TikTok Cookie 已同步"
-            hard_stop = native_category in {"auth_failure", "verification_required"}
+            hard_stop = native_category in {"auth_failure", "verification_required", "region_blocked"}
             tk_browser_state: dict = {}
             if not u and not hard_stop:
                 if app_runtime.browser is None or identity is None:
@@ -542,8 +604,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                             ):
                                 cookie_refreshed = True
                                 keepalive_note = "B站响应 Cookie 已同步"
-            auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-            if not u and bmode == "hybrid" and not auth_failed and app_runtime.browser is not None:
+            err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+            hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+            if not u and bmode == "hybrid" and not hard_block and app_runtime.browser is not None:
                 u, err = await fetch_bili_self_profile(app_runtime.browser, identity)
                 used_browser = True
             elif not u and bmode == "browser":
@@ -619,8 +682,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     return _done("ok")
                 if perr and not err:
                     err = perr
-            auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-            if not u and (rmode == "browser" or (rmode == "hybrid" and not auth_failed)):
+            err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+            hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+            if not u and (rmode == "browser" or (rmode == "hybrid" and not hard_block)):
                 if app_runtime.browser is None:
                     return _done("error", "browser_unavailable")
                 u, err = await fetch_rednote_self_profile(app_runtime.browser, identity)
@@ -736,8 +800,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                     u, err = await fcli.fetch_self_profile()
                 if u and fcli.cookie_changed and fcli.has_login_cookies:
                     fb_enriched_state = build_facebook_storage_state(fcli.cookies)
-            auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-            if not u and fmode == "hybrid" and not auth_failed and app_runtime.browser is not None:
+            err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+            hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+            if not u and fmode == "hybrid" and not hard_block and app_runtime.browser is not None:
                 u, err = await fetch_facebook_self_profile(app_runtime.browser, identity)
                 used_browser = True
             elif not u and fmode == "browser":
@@ -791,7 +856,7 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             if mode in {"api", "hybrid"}:
                 cookie = douyin_cookie_from_state(state)
                 if not cookie:
-                    err = "api_missing_cookie"
+                    err = "logged_out:缺少抖音登录 Cookie" if mode == "api" else "api_missing_cookie"
                 else:
                     try:
                         client = DouyinClient(
@@ -818,8 +883,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                                 keepalive_note = "抖音 API Cookie 已同步"
                     except Exception as exc:
                         err = exc
-            auth_failed = classify_platform_error(err)[0] == RiskCategory.AUTH
-            if not u and mode == "hybrid" and not auth_failed:
+            err_cat = classify_platform_error(err)[0] if err else RiskCategory.BUSINESS
+            hard_block = err_cat in {RiskCategory.AUTH, RiskCategory.RISK}
+            if not u and mode == "hybrid" and not hard_block:
                 if app_runtime.browser is None:
                     return _done("error", err or "browser_unavailable")
                 u, browser_err = await fetch_self_profile(app_runtime.browser, identity)
@@ -891,7 +957,14 @@ async def _enrich_account_profile(account_id: int, state: str, *,
                 acc.uid = str(p["uid"])
             acc.douyin_id = p.get("douyin_id") or acc.douyin_id
             acc.avatar = p.get("avatar") or acc.avatar
-            if platform in {"kuaishou", "bilibili", "instagram", "twitter"}:
+            if platform == "kuaishou" and u.get("_creator_only") and not u.get("_has_stats"):
+                acc.follower_count = int(p.get("follower_count") or 0) or acc.follower_count
+                acc.following_count = int(p.get("following_count") or 0) or acc.following_count
+                acc.aweme_count = int(p.get("aweme_count") or 0) or acc.aweme_count
+                acc.total_favorited = int(p.get("total_favorited") or 0) or acc.total_favorited
+                if p.get("gender"):
+                    acc.gender = str(p.get("gender") or "")
+            elif platform in {"kuaishou", "bilibili", "instagram", "twitter"}:
                 # 上述平台资料接口会明确返回 0；不能用 ``or`` 保留旧值，否则
                 # 取消关注、删光作品等场景会让账号卡片一直显示过期数据。
                 acc.follower_count = int(p.get("follower_count") or 0)
@@ -1005,6 +1078,9 @@ async def _enrich_account_profile(account_id: int, state: str, *,
             acc.keepalive_note = "登录态已失效，请重新登录"
             s.add(acc); s.commit()
             return _done("invalid", err or "logged_out")
+        if err:
+            acc.keepalive_note = f"资料校验失败：{str(err).strip()}"[:200]
+            s.add(acc); s.commit()
     if err:
         logging.getLogger("creatorhub.profile").warning(
             "账号资料读取失败 account=%s platform=%s err=%s", account_id, platform, err,

@@ -46,6 +46,8 @@ class KeywordCollector(
         self.cfg = cfg
         self.browser = browser
         self.downloader = downloader
+        self._collection_download_tasks: dict[int, asyncio.Task] = {}
+        self._canceled_collection_downloads: set[int] = set()
 
     async def _xhs_gap(self, seconds: float) -> None:
         base = max(0.0, float(seconds or 0.0))
@@ -55,11 +57,27 @@ class KeywordCollector(
             0.0, float(self.cfg.engine.xhs_request_jitter or 0.0)))
         await asyncio.sleep(base * random.uniform(1.0, 1.0 + jitter))
 
-    def _xhs_browser_reads_enabled(self) -> bool:
-        return bool(
-            self.cfg.engine.xhs_read_mode == "browser"
-            and callable(getattr(self.browser, "visible_page", None))
-        )
+    def _xhs_browser_reads_enabled(self, identity_or_account=None) -> bool:
+        if not callable(getattr(self.browser, "visible_page", None)):
+            return False
+        if self.cfg.engine.xhs_read_mode == "browser":
+            return True
+        if identity_or_account is not None:
+            resolver = getattr(self.browser, "effective_browser_backend", None)
+            if callable(resolver):
+                try:
+                    if resolver(identity_or_account) == "bitbrowser":
+                        return True
+                except Exception:
+                    pass
+            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+                return True
+            if (
+                bool(getattr(self.cfg.engine, "xhs_publish_role_force_browser", True))
+                and str(getattr(identity_or_account, "account_role", "") or "").strip().lower() == "publish"
+            ):
+                return True
+        return False
 
     def _rednote_read_mode(self) -> str:
         mode = str(getattr(self.cfg.engine, "rednote_read_mode", "hybrid") or "hybrid").lower()
@@ -330,7 +348,7 @@ class KeywordCollector(
                     timeout=self.cfg.engine.request_timeout_seconds, proxy=proxy,
                     storage_state=dy_state,
                     **douyin_client_environment(identity))
-        elif job.platform == "xhs" and not self._xhs_browser_reads_enabled():
+        elif job.platform == "xhs" and not self._xhs_browser_reads_enabled(account or identity):
             cookie = cookie_str_from_state(account.storage_state)
             if not has_a1(cookie):
                 raise RuntimeError("小红书登录态缺少 a1，请重新扫码登录")
@@ -348,7 +366,7 @@ class KeywordCollector(
             if mode == "api":
                 # 纯 API：只创建 HTTP session，不启动 Chromium，也不给后续评论
                 # 路径传 page context。失败由任务记录，不做隐式浏览器回退。
-                self._progress(job_id, step="启动抖音官方 CLI / API 采集")
+                self._progress(job_id, step="启动抖音 API 采集")
                 if douyin_client is not None:
                     async with douyin_client.session_scope():
                         return await self._run_keywords(
@@ -358,10 +376,10 @@ class KeywordCollector(
                     job_id, job, account, keywords, proxy,
                     douyin_client=None, context=None)
 
-            # Hybrid 先走官方 CLI / API；只有普通兼容性失败才允许浏览器回退。
+            # Hybrid 先走 API；只有普通兼容性失败才允许浏览器回退。
             # verification_required/风控/登录/网络信号由调度器冷却，不开浏览器。
             if mode == "hybrid":
-                self._progress(job_id, step="启动抖音官方 CLI / API 优先采集")
+                self._progress(job_id, step="启动抖音 API 优先采集")
                 if douyin_client is not None:
                     async with douyin_client.session_scope():
                         return await self._run_keywords(
@@ -548,7 +566,7 @@ class KeywordCollector(
                              yt_client: YouTubeClient | None = None,
                              context=None, identity=None) -> dict:
 
-        browser_reads = self._xhs_browser_reads_enabled()
+        browser_reads = self._xhs_browser_reads_enabled(account or identity)
         title_label = (
             ("、".join(keywords[:3]) + (f" 等 {len(keywords)} 词" if len(keywords) > 3 else ""))
             if job.source_type == "keyword"
@@ -719,65 +737,17 @@ class KeywordCollector(
                 detail_raw = raw
                 source = ""
                 if job.platform == "douyin":
-                    if raw.get("_cli_source") == "douyin_open_cli":
+                    aweme = parse_aweme(raw, job.video_quality or "highest")
+                    if aweme is None and raw.get("aweme_id"):
                         author = raw.get("author") or {}
-                        stats = raw.get("statistics") or {}
-                        vid_obj = raw.get("video") or {}
-                        from app.platforms.douyin.extract import pick_douyin_cover
-                        cov_url = pick_douyin_cover(vid_obj)
-                        av_list = (author.get("avatar_thumb") or {}).get("url_list") or []
-                        dur_ms = int(vid_obj.get("duration") or 0)
                         aweme = Aweme(
-                            aweme_id=str(raw.get("aweme_id") or ""),
+                            aweme_id=str(raw.get("aweme_id")),
                             desc=(raw.get("desc") or "").strip(),
                             create_time=int(raw.get("create_time") or 0),
                             author_name=author.get("nickname") or "",
-                            media_type=str(raw.get("_cli_media_type") or "video"),
-                            cover=cov_url,
-                            like_count=int(stats.get("digg_count") or 0),
-                            comment_count=int(stats.get("comment_count") or 0),
-                            duration=int(dur_ms / 1000) if dur_ms else 0,
-                            avatar=av_list[0] if av_list else "",
-                            platform="douyin",
-                            source_url=str(raw.get("_cli_source_url") or ""),
+                            media_type="images" if raw.get("images") else "video",
                         )
-                        # 仅当本任务需要下载媒体时，按需用原生 DouyinClient 补全无水印媒体直链
-                        if _collection_should_download(aweme, job) and douyin_client is not None and aweme.aweme_id:
-                            try:
-                                det = await douyin_client.fetch_video_detail(aweme.aweme_id)
-                                if det:
-                                    full_aw = parse_aweme(det, job.video_quality or "highest")
-                                    if full_aw is not None:
-                                        full_aw.like_count = max(full_aw.like_count, aweme.like_count)
-                                        full_aw.comment_count = max(full_aw.comment_count, aweme.comment_count)
-                                        if not full_aw.author_name:
-                                            full_aw.author_name = aweme.author_name
-                                        if not full_aw.desc:
-                                            full_aw.desc = aweme.desc
-                                        if not full_aw.cover:
-                                            full_aw.cover = aweme.cover
-                                        if not full_aw.avatar:
-                                            full_aw.avatar = aweme.avatar
-                                        if not full_aw.source_url:
-                                            full_aw.source_url = aweme.source_url
-                                        aweme = full_aw
-                                        detail_raw = det
-                            except Exception as exc:
-                                log.debug("抖音 CLI 搜索条目补全媒体详情失败(%s): %s", aweme.aweme_id, exc)
-                        if _collection_should_download(aweme, job) and not aweme.medias:
-                            detail_error = "官方 CLI 搜索已保存元数据，未能取得无水印媒体直链（可稍后点手动下载）"
-                    else:
-                        aweme = parse_aweme(raw, job.video_quality or "highest")
-                        if aweme is None and raw.get("aweme_id"):
-                            author = raw.get("author") or {}
-                            aweme = Aweme(
-                                aweme_id=str(raw.get("aweme_id")),
-                                desc=(raw.get("desc") or "").strip(),
-                                create_time=int(raw.get("create_time") or 0),
-                                author_name=author.get("nickname") or "",
-                                media_type="images" if raw.get("images") else "video",
-                            )
-                            detail_error = "未取得媒体地址"
+                        detail_error = "未取得媒体地址"
                     token = ""
                 elif job.platform == "kuaishou":
                     aweme = parse_ks_feed(raw, job.video_quality or "highest")
@@ -1111,4 +1081,6 @@ class KeywordCollector(
             raise
         finally:
             await _drain_downloads(cancel=self._cancel_requested(job_id))
+            if hasattr(self, "_settle_unfinished_job_downloads"):
+                self._settle_unfinished_job_downloads(job_id)
             self._JOB_RUNTIME.pop(int(job_id), None)

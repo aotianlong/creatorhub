@@ -236,14 +236,18 @@ async function withBusy(btn, label, fn) {
 // 从内联 onclick 处理器里拿到被点的按钮(event 在同步阶段有效)
 function evtBtn() { try { return event.target.closest("button"); } catch (e) { return null; } }
 function toast(msg, type = "info", ms = 3600) {
+  const rawText = String(msg ?? "");
+  const displayMsg = rawText.length > 360
+    ? rawText.slice(0, 340).trimEnd() + "…（详细报错请查看页面提示或日志）"
+    : rawText;
   // Composer errors belong beside its return action, not over the retry button.
-  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: msg, type })) return;
+  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: displayMsg, type })) return;
   const box = $("toasts");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.setAttribute("role", type === "err" ? "alert" : "status");
   const sym = type === "ok" ? "i-check" : type === "err" ? "i-x" : "i-info";
-  el.innerHTML = `${ic(sym)}<span>${esc(msg)}</span>` +
+  el.innerHTML = `${ic(sym)}<span>${esc(displayMsg)}</span>` +
     `<button class="toast-close" type="button" aria-label="关闭提示">${ic("i-x")}</button>`;
   box.appendChild(el);
   let timer = null;
@@ -579,6 +583,7 @@ function uiPrompt({ title, hint, value, placeholder, multiline, rows, secret = f
     transcript: { label: "文案提取", tab: "media-hub" },
     transcript_batch: { label: "批量提文案", tab: "media-hub" },
     remix: { label: "视频二创", tab: "remix-studio" },
+    remix_gen: { label: "AI 生成画面", tab: "remix-studio" },
     remix_variant: { label: "多号变体", tab: "publish" },
     runtime: { label: "系统组件", tab: "accounts" },
     task: { label: "后台任务", tab: "queue" },
@@ -991,7 +996,7 @@ function uiPrompt({ title, hint, value, placeholder, multiline, rows, secret = f
     if (task.platform && typeof PLATFORM !== "undefined" && task.platform !== PLATFORM && !["share-download", "accounts", "queue", "media-hub", "remix-studio"].includes(targetTab)) {
       if (typeof switchPlatform === "function") switchPlatform(task.platform);
     }
-    if (task.category === "remix" && task.extra?.project_id) {
+    if ((task.category === "remix" || task.category === "remix_gen") && task.extra?.project_id) {
       const pid = Number(task.extra.project_id);
       window.__chRemixProjectId = pid;
       if (typeof switchTab === "function") switchTab("remix-studio", true);
@@ -2838,14 +2843,24 @@ let qrTimer = null;
 let preLoginBrowserBackend = "default";
 let preLoginBrowserCatalog = null;
 function browserChoiceParts(choice) {
-  const [backend, runtimeId = ""] = String(choice || "default").split("::", 2);
-  return { backend: backend || "default", runtimeId };
+  const parts = String(choice || "default").split("::");
+  const backend = parts[0] || "default";
+  if (backend === "bitbrowser") {
+    return {
+      backend: "bitbrowser",
+      runtimeId: "",
+      externalProfileId: parts[1] || "",
+      externalProfileName: parts.slice(2).join("::") || "",
+    };
+  }
+  return { backend, runtimeId: parts[1] || "", externalProfileId: "", externalProfileName: "" };
 }
-function browserChoiceOptions(catalog, { localOnly = false } = {}) {
+function browserChoiceOptions(catalog, { localOnly = false, includeBitbrowser = true } = {}) {
   const backends = catalog.backends || [];
   const defaultBackend = backends.find(item => item.name === catalog.default);
   const local = backends.find(item => item.name === "local");
   const fingerprint = backends.find(item => item.name === "fingerprint_chromium");
+  const bitbrowser = backends.find(item => item.name === "bitbrowser");
   const runtimes = catalog.runtimes || [];
   const options = [];
   if (!localOnly || catalog.default === "local") options.push({
@@ -2867,6 +2882,11 @@ function browserChoiceOptions(catalog, { localOnly = false } = {}) {
     value: "fingerprint_chromium",
     label: fingerprint.label + (fingerprint.available ? "" : ` · 不可用：${fingerprint.detail || "未配置"}`),
     disabled: !fingerprint.available,
+  });
+  if (!localOnly && includeBitbrowser && bitbrowser) options.push({
+    value: "bitbrowser",
+    label: "比特浏览器（接管外部已养窗口）" + (bitbrowser.available ? "" : ` · 不可用：${bitbrowser.detail || "未配置"}`),
+    disabled: !bitbrowser.available,
   });
   return options;
 }
@@ -3516,6 +3536,9 @@ function freshPreLoginFingerprint(browserBackend, platform = PLATFORM) {
     viewport_mode: "auto", location_mode: "auto",
     geolocation_permission: "allow", webrtc_mode: "conceal", extra_args: "",
     runtime_version: runtime.version || "",
+    compat_auto_disable_spoofing: Array.isArray(runtime.compat_auto_disable_spoofing)
+      ? runtime.compat_auto_disable_spoofing : [],
+    compat_note: runtime.compat_note || "",
   };
 }
 async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM) {
@@ -3527,11 +3550,351 @@ async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM)
   const draft = freshPreLoginFingerprint(browserBackend, platform);
   const account = {
     nickname: "新账号",
-    environment: { runtime_version: draft.runtime_version },
+    environment: {
+      runtime_version: draft.runtime_version,
+      compat_auto_disable_spoofing: draft.compat_auto_disable_spoofing,
+      compat_note: draft.compat_note,
+    },
   };
   const action = await uiFingerprintEditor(account, draft, { preLogin: true });
   if (!action) return null;
   return action.action === "auto" ? "" : action.data;
+}
+function bitbrowserShortId(profileId) {
+  const pid = String(profileId || "").trim();
+  if (pid.length <= 14) return pid;
+  return `${pid.slice(0, 8)}…${pid.slice(-4)}`;
+}
+function bitbrowserProfileDisplay(item) {
+  const pid = String(item?.profile_id || "").trim();
+  const rawName = String(item?.name || "").trim();
+  const seq = String(item?.serial_number || "").trim();
+  const remark = String(item?.remark || "").trim();
+  const groupName = String(item?.group_name || "").trim();
+  const ipCountry = String(item?.ip_country || "").trim();
+  const ip = String(item?.ip || "").trim();
+  const proxyLabel = String(item?.proxy_label || "").trim();
+  const isRawIdName = !rawName || rawName.toLowerCase() === pid.toLowerCase();
+  const title = !isRawIdName
+    ? rawName
+    : (remark ? remark : (seq ? `窗口 #${seq}` : `窗口 ${bitbrowserShortId(pid)}`));
+  const saveName = !isRawIdName
+    ? rawName
+    : (remark ? remark : (seq ? `窗口 #${seq}` : bitbrowserShortId(pid)));
+  const subParts = [];
+  if (pid) subParts.push(`ID ${bitbrowserShortId(pid)}`);
+  if (groupName) subParts.push(groupName);
+  if (remark && remark !== title) subParts.push(remark);
+  if (proxyLabel) subParts.push(proxyLabel);
+  else if (ip) subParts.push(`IP ${ip}`);
+  else subParts.push("窗口内托管网络");
+  return {
+    pid,
+    shortId: bitbrowserShortId(pid),
+    seq,
+    title,
+    saveName,
+    ipCountry,
+    groupName,
+    remark,
+    ip,
+    proxyLabel,
+    subText: subParts.join(" · "),
+    searchHay: [seq ? `#${seq}` : "", seq, rawName, title, pid, groupName, remark, ipCountry, ip, proxyLabel]
+      .filter(Boolean).join(" ").toLowerCase(),
+  };
+}
+function bitbrowserGeoLooksMainland(ipCountry) {
+  const txt = String(ipCountry || "").trim();
+  if (!txt) return null;
+  const first = txt.split(/[·/\s,-]+/).filter(Boolean)[0] || txt;
+  return isMainlandGeoClient(first, txt, txt);
+}
+function mountBitbrowserPickerControl(container, {
+  platform = PLATFORM,
+  excludeAccountId = null,
+  initialProfileId = "",
+  initialProfileName = "",
+  onSummary = null,
+} = {}) {
+  const pf = platform || "douyin";
+  const domestic = isDomesticPlatform(pf);
+  const pfName = (typeof PF_NAME !== "undefined" && PF_NAME[pf]) ? PF_NAME[pf] : pf;
+  const excludeNum = excludeAccountId === null || excludeAccountId === undefined ? null : Number(excludeAccountId);
+  let profiles = [];
+  let loaded = false;
+  let loading = false;
+  let loadError = "";
+  let filter = "all";
+  let query = "";
+  let selectedId = String(initialProfileId || "").trim();
+  let selectedName = String(initialProfileName || "").trim();
+  let manualOpen = false;
+
+  container.innerHTML = `<div class="pxp-wrap bitp-wrap">
+    <div class="pxp-toolbar">
+      <div class="pxp-filters">
+        <button type="button" class="pxp-flt-btn active" data-bitp-flt="all" id="bitp-flt-all">全部</button>
+        <button type="button" class="pxp-flt-btn" data-bitp-flt="available" id="bitp-flt-avail">本平台可用</button>
+      </div>
+      <div class="bitp-tools-right">
+        <input id="bitp-search" class="pxp-search" type="search" placeholder="搜索 #序号、名称、地区、分组或 ID…" aria-label="搜索比特浏览器窗口" autocomplete="off">
+        <button type="button" class="ghost sm bitp-refresh-btn" id="bitp-refresh" title="重新从比特浏览器 Local API 读取窗口列表">${ic("i-refresh")}刷新</button>
+      </div>
+    </div>
+    <div id="bitp-list" class="pxp-list bitp-list" role="listbox" aria-label="比特浏览器窗口列表"></div>
+    <div id="bitp-warn" hidden></div>
+    <div class="bitp-manual-bar">
+      <button type="button" class="ghost sm bitp-manual-toggle" id="bitp-manual-toggle" aria-expanded="false">手动填写窗口 ID</button>
+      <span class="mut bitp-tip">网络代理、WebRTC 与硬件指纹由所选比特窗口全权托管</span>
+    </div>
+    <div id="bitp-manual-panel" class="pxp-card bitp-manual-panel" hidden>
+      <div class="form-grid cols-2">
+        <div class="form-field">
+          <label for="bitp-manual-id">窗口 ID（id）</label>
+          <input id="bitp-manual-id" value="${esc(selectedId)}" placeholder="粘贴比特浏览器窗口 ID" autocomplete="off">
+        </div>
+        <div class="form-field">
+          <label for="bitp-manual-name">窗口备注名（可选）</label>
+          <input id="bitp-manual-name" value="${esc(selectedName)}" placeholder="便于账号列表展示，如 窗口 #22" autocomplete="off">
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const fltAllBtn = container.querySelector("#bitp-flt-all");
+  const fltAvailBtn = container.querySelector("#bitp-flt-avail");
+  const searchInp = container.querySelector("#bitp-search");
+  const refreshBtn = container.querySelector("#bitp-refresh");
+  const listEl = container.querySelector("#bitp-list");
+  const warnEl = container.querySelector("#bitp-warn");
+  const manualToggle = container.querySelector("#bitp-manual-toggle");
+  const manualPanel = container.querySelector("#bitp-manual-panel");
+  const manualIdInp = container.querySelector("#bitp-manual-id");
+  const manualNameInp = container.querySelector("#bitp-manual-name");
+
+  const boundStateFor = item => {
+    const allBound = Array.isArray(item.bound_accounts) ? item.bound_accounts : [];
+    const boundSelf = excludeNum !== null
+      ? allBound.find(b => b.platform === pf && Number(b.id) === excludeNum) || null
+      : null;
+    const boundSameOther = allBound.find(
+      b => b.platform === pf && (excludeNum === null || Number(b.id) !== excludeNum)
+    ) || null;
+    const boundOtherPf = allBound.filter(b => b.platform !== pf);
+    return { boundSelf, boundSameOther, boundOtherPf };
+  };
+
+  const syncManualVisibility = () => {
+    if (manualPanel) manualPanel.hidden = !manualOpen;
+    if (manualToggle) {
+      manualToggle.setAttribute("aria-expanded", manualOpen ? "true" : "false");
+      manualToggle.textContent = manualOpen ? "收起手动填写" : "手动填写窗口 ID";
+    }
+  };
+
+  const emitSummary = () => {
+    if (typeof onSummary !== "function") return;
+    if (!selectedId) {
+      onSummary("请从上方列表选择一个比特浏览器窗口（或点击「手动填写窗口 ID」）");
+      return;
+    }
+    const found = profiles.find(p => p.profile_id === selectedId);
+    if (found) {
+      const m = bitbrowserProfileDisplay(found);
+      const seqPrefix = m.seq && !m.title.includes(`#${m.seq}`) ? `#${m.seq} ` : "";
+      onSummary(`已选比特窗口：${seqPrefix}${m.title}${m.ipCountry ? ` · ${m.ipCountry}` : ""}`);
+    } else {
+      onSummary(`已填写比特窗口 ID：${bitbrowserShortId(selectedId)}`);
+    }
+  };
+
+  const render = () => {
+    const decorated = profiles.map((item, idx) => ({
+      item,
+      idx,
+      meta: bitbrowserProfileDisplay(item),
+      bound: boundStateFor(item),
+    }));
+    const availableCount = decorated.filter(x => !x.bound.boundSameOther).length;
+    if (fltAllBtn) fltAllBtn.textContent = loaded ? `全部 (${decorated.length})` : "全部";
+    if (fltAvailBtn) fltAvailBtn.textContent = loaded ? `本平台可用 (${availableCount})` : "本平台可用";
+    container.querySelectorAll("[data-bitp-flt]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.bitpFlt === filter);
+    });
+    if (refreshBtn) refreshBtn.disabled = loading;
+
+    if (loading && !loaded) {
+      listEl.innerHTML = `<div class="pxp-empty"><span>正在连接比特浏览器 Local API 读取窗口列表…</span></div>`;
+    } else if (loadError) {
+      listEl.innerHTML = `<div class="pxp-empty">
+        <span>无法读取比特浏览器窗口：${esc(loadError)}</span>
+        <span class="mut" style="font-size:11px">请确认比特浏览器已启动并登录，在「账号管理 → 浏览器内核」核对 Local API 地址/Token，或直接下方手动填写窗口 ID。</span>
+        <button type="button" class="ghost sm" id="bitp-retry-btn">${ic("i-refresh")}重新连接</button>
+      </div>`;
+      const retryBtn = listEl.querySelector("#bitp-retry-btn");
+      if (retryBtn) retryBtn.onclick = () => fetchProfiles(true);
+    } else if (!decorated.length) {
+      listEl.innerHTML = `<div class="pxp-empty">
+        <span>未读取到比特浏览器窗口</span>
+        <span class="mut" style="font-size:11px">请先在比特浏览器客户端创建窗口后点击刷新，或在下方手动粘贴窗口 ID。</span>
+      </div>`;
+    } else {
+      const q = query.trim().toLowerCase();
+      const sorted = decorated
+        .filter(({ meta, bound }) => {
+          if (filter === "available" && bound.boundSameOther) return false;
+          if (q && !meta.searchHay.includes(q)) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const rank = x => (x.bound.boundSelf ? 0 : (x.bound.boundSameOther ? 2 : 1));
+          return rank(a) - rank(b) || a.idx - b.idx;
+        });
+
+      if (!sorted.length) {
+        listEl.innerHTML = `<div class="pxp-empty">
+          <span>没有匹配「${esc(query.trim() || "本平台可用")}」的比特浏览器窗口</span>
+          <button type="button" class="ghost sm" id="bitp-reset-flt">显示全部窗口 (${decorated.length})</button>
+        </div>`;
+        const rst = listEl.querySelector("#bitp-reset-flt");
+        if (rst) rst.onclick = () => { filter = "all"; query = ""; if (searchInp) searchInp.value = ""; render(); };
+      } else {
+        listEl.innerHTML = sorted.map(({ meta, bound }) => {
+          const isSel = meta.pid === selectedId && !bound.boundSameOther;
+          const isDis = Boolean(bound.boundSameOther);
+          const curBadge = bound.boundSelf ? `<span class="pill downloading bare">当前绑定</span>` : "";
+          const sameBadge = bound.boundSameOther
+            ? `<span class="pill bare" title="同平台已绑定账号：${esc(bound.boundSameOther.nickname)}">已绑 · ${esc(bound.boundSameOther.nickname)}</span>`
+            : "";
+          const otherBadge = bound.boundOtherPf.length
+            ? `<span class="pill bare" title="已绑定其他平台：${esc(bound.boundOtherPf.map(b => `${(typeof PF_NAME !== "undefined" && PF_NAME[b.platform]) || b.platform}·${b.nickname}`).join("、"))}">跨平台(${bound.boundOtherPf.length})</span>`
+            : "";
+          const availBadge = !isDis ? `<span class="pill active bare">可用</span>` : "";
+          const showSeq = meta.seq && !meta.title.includes(`#${meta.seq}`);
+          const cls = ["pxp-item", "bitp-item", isSel ? "selected" : "", isDis ? "disabled-node bitp-disabled" : ""]
+            .filter(Boolean).join(" ");
+          return `<div class="${cls}" data-bitp-id="${esc(meta.pid)}" role="option" tabindex="${isDis ? "-1" : "0"}" aria-selected="${isSel ? "true" : "false"}" aria-disabled="${isDis ? "true" : "false"}">
+            <div class="pxp-main">
+              <span class="pxp-radio" aria-hidden="true"></span>
+              <div class="pxp-copy">
+                <div class="pxp-title-line">
+                  ${showSeq ? `<span class="pxp-proto bitp-seq">#${esc(meta.seq)}</span>` : ""}
+                  <span class="pxp-name" title="${esc(meta.title)}">${esc(meta.title)}</span>
+                  ${meta.ipCountry ? `<span class="pxp-geo" title="${esc(meta.ipCountry)}">${esc(meta.ipCountry)}</span>` : ""}
+                </div>
+                <div class="pxp-sub-line" title="${esc(meta.pid)} · ${esc(meta.subText)}">${esc(meta.subText)}</div>
+              </div>
+            </div>
+            <div class="pxp-badges">${curBadge}${sameBadge}${otherBadge}${availBadge}</div>
+          </div>`;
+        }).join("");
+
+        listEl.querySelectorAll("[data-bitp-id]").forEach(row => {
+          if (row.getAttribute("aria-disabled") === "true") return;
+          const pick = () => {
+            const pid = row.dataset.bitpId || "";
+            const found = profiles.find(p => p.profile_id === pid);
+            const m = found ? bitbrowserProfileDisplay(found) : null;
+            selectedId = pid;
+            selectedName = m ? m.saveName : "";
+            if (manualIdInp) manualIdInp.value = selectedId;
+            if (manualNameInp) manualNameInp.value = selectedName;
+            render();
+          };
+          row.addEventListener("click", pick);
+          row.addEventListener("keydown", ev => {
+            if (ev.key === " " || ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); pick(); }
+          });
+        });
+      }
+    }
+
+    if (warnEl) {
+      const picked = profiles.find(p => p.profile_id === selectedId);
+      const geo = picked ? String(picked.ip_country || "").trim() : "";
+      const isMainland = bitbrowserGeoLooksMainland(geo);
+      let warnMsg = "";
+      if (geo && domestic && isMainland === false) {
+        warnMsg = `提示：该窗口上次记录出口地区为「${geo}」，国内平台（${pfName}）使用境外出口可能触发异地风控或验证码，请确认是否符合运营预期（不拦截启动）。`;
+      } else if (geo && !domestic && isMainland === true) {
+        warnMsg = `提示：该窗口上次记录出口地区为「${geo}」，海外平台（${pfName}）使用大陆出口可能无法直连，请确认窗口内代理设置（不拦截启动）。`;
+      }
+      warnEl.hidden = !warnMsg;
+      warnEl.innerHTML = warnMsg
+        ? `<div class="pxp-inline-warn">${ic("i-alert")}<span>${esc(warnMsg)}</span></div>`
+        : "";
+    }
+    syncManualVisibility();
+    emitSummary();
+  };
+
+  const fetchProfiles = async (force = false) => {
+    if (loading || (loaded && !force)) return;
+    loading = true;
+    loadError = "";
+    render();
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/profiles?page=1&page_size=100");
+      profiles = res.profiles || [];
+      loaded = true;
+      loadError = "";
+      if (selectedId && !profiles.some(p => p.profile_id === selectedId)) {
+        manualOpen = true;
+      }
+    } catch (err) {
+      loadError = err.message || "连接失败";
+      manualOpen = true;
+    } finally {
+      loading = false;
+      render();
+    }
+  };
+
+  container.querySelectorAll("[data-bitp-flt]").forEach(btn => {
+    btn.addEventListener("click", () => { filter = btn.dataset.bitpFlt; render(); });
+  });
+  if (searchInp) {
+    searchInp.addEventListener("input", () => { query = searchInp.value; render(); });
+    searchInp.addEventListener("keydown", ev => { if (ev.key === "Enter") ev.preventDefault(); });
+  }
+  if (refreshBtn) refreshBtn.addEventListener("click", () => fetchProfiles(true));
+  if (manualToggle) {
+    manualToggle.addEventListener("click", () => {
+      manualOpen = !manualOpen;
+      syncManualVisibility();
+      if (manualOpen) requestAnimationFrame(() => manualIdInp?.focus());
+    });
+  }
+  if (manualIdInp) {
+    manualIdInp.addEventListener("input", () => {
+      selectedId = manualIdInp.value.trim();
+      const found = profiles.find(p => p.profile_id === selectedId);
+      if (found && manualNameInp && !manualNameInp.value.trim()) {
+        selectedName = bitbrowserProfileDisplay(found).saveName;
+      }
+      render();
+    });
+  }
+  if (manualNameInp) {
+    manualNameInp.addEventListener("input", () => {
+      selectedName = manualNameInp.value.trim();
+    });
+  }
+
+  render();
+  return {
+    ensureLoaded: () => fetchProfiles(false),
+    refresh: () => fetchProfiles(true),
+    getValue() {
+      const pid = String((manualIdInp ? manualIdInp.value : selectedId) || "").trim();
+      const found = profiles.find(p => p.profile_id === pid);
+      const customName = String((manualNameInp ? manualNameInp.value : selectedName) || "").trim();
+      const resolvedName = customName || (found ? bitbrowserProfileDisplay(found).saveName : "");
+      return { profileId: pid, profileName: resolvedName };
+    },
+    emitSummary,
+  };
 }
 // 扫码前一体化环境与代理配置：将「选浏览器内核 + 指纹模式 + 选代理」合并为单步弹窗
 async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
@@ -3550,8 +3913,10 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     toast("读取登录环境失败：" + e.message, "err");
     return null;
   }
-  const backendOpts = browserChoiceOptions(catalog, { localOnly: false });
-  const initialBackend = isXhs && preLoginBrowserBackend === "default" ? "local" : preLoginBrowserBackend;
+  const backendOpts = browserChoiceOptions(catalog, { localOnly: false, includeBitbrowser: true });
+  const initialRaw = browserChoiceParts(preLoginBrowserBackend).backend === "bitbrowser"
+    ? "bitbrowser" : preLoginBrowserBackend;
+  const initialBackend = initialRaw;
   const effectiveFor = val => {
     const parts = browserChoiceParts(val);
     return parts.backend === "default" ? catalog.default : parts.backend;
@@ -3572,8 +3937,9 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
           ${backendOpts.map(o => `<option value="${esc(o.value)}"${o.value === initialBackend ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
         </select>
         <p class="prelogin-env-hint">${isXhs
-          ? "单号推荐使用系统 Chrome/CDP 原生环境；同机运营多个小红书号可选 Fingerprint Chromium 隔离底层硬件指纹。"
+          ? "单号推荐使用系统 Chrome/CDP 原生环境；同机多小红书号推荐 Fingerprint Chromium 或直接接管比特浏览器独立窗口。"
           : "扫码、Cookie 落地与后续任务共用同一独立 Profile，确保登录态与环境一致。"}</p>
+        <p class="prelogin-env-hint" id="pl-compat-note" hidden style="color:var(--warn,#d97706)"></p>
         <div class="prelogin-fp-row" id="pl-fp-row" hidden>
           <div>
             <b>硬件与环境指纹</b>
@@ -3585,7 +3951,14 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
           </div>
         </div>
       </div>
-      <div class="prelogin-section" style="margin-bottom:0">
+      <div class="prelogin-section" id="pl-bitbrowser-section" hidden style="margin-bottom:0">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>选择比特浏览器窗口</span></span>
+          <span class="mut" style="font-size:11px">已登录窗口也可在「浏览器内核」免扫码导入</span>
+        </div>
+        <div id="pl-bitbrowser-mount"></div>
+      </div>
+      <div class="prelogin-section" id="pl-proxy-section" style="margin-bottom:0">
         <div class="prelogin-sec-head">
           <span class="prelogin-sec-title">${ic("i-globe")}<span>本次登录使用的代理</span></span>
           <span class="mut" style="font-size:11px">建议一号一独立代理防关联</span>
@@ -3596,12 +3969,52 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     const backendSel = $("pl-backend");
     enhanceSelect(backendSel);
     const fpRow = $("pl-fp-row");
+    const compatNoteEl = $("pl-compat-note");
+    const bitSection = $("pl-bitbrowser-section");
+    const proxySection = $("pl-proxy-section");
+
+    const bitPicker = mountBitbrowserPickerControl($("pl-bitbrowser-mount"), {
+      platform: pf,
+      onSummary: text => {
+        if (!_uiBusy && $("ui-feedback") && effectiveFor(backendSel.value) === "bitbrowser") {
+          uiEditorNotice(text, false);
+        }
+      },
+    });
+
+    const selectedRuntimeFor = val => {
+      const parts = browserChoiceParts(val);
+      const runtimes = (catalog || {}).runtimes || [];
+      if (effectiveFor(val) !== "fingerprint_chromium") return null;
+      return runtimes.find(item => item.runtime_id === parts.runtimeId)
+        || runtimes.find(item => item.is_default) || null;
+    };
     const syncOkLabel = () => {
-      const isFp = effectiveFor(backendSel.value) === "fingerprint_chromium";
+      const eff = effectiveFor(backendSel.value);
+      const isFp = eff === "fingerprint_chromium";
+      const isBit = eff === "bitbrowser";
       if (fpRow) fpRow.hidden = !isFp;
+      if (bitSection) bitSection.hidden = !isBit;
+      if (proxySection) proxySection.hidden = isBit;
+      if (isBit) bitPicker.ensureLoaded();
+      if (compatNoteEl) {
+        const rt = selectedRuntimeFor(backendSel.value);
+        const note = rt && rt.compat_note ? String(rt.compat_note) : "";
+        compatNoteEl.textContent = note;
+        compatNoteEl.hidden = !note;
+      }
+      if (!_uiBusy && $("ui-feedback")) {
+        if (isBit) {
+          bitPicker.emitSummary();
+        } else if (latestSummary) {
+          uiEditorNotice(latestSummary, false);
+        }
+      }
       const okBtn = $("ui-ok");
       if (okBtn && !_uiBusy) {
-        const nextTxt = (isFp && fpMode === "custom") ? "下一步：配置指纹" : "开始扫码登录";
+        const nextTxt = (isFp && fpMode === "custom")
+          ? "下一步：配置指纹"
+          : (isBit ? "启动比特浏览器并登录" : "开始扫码登录");
         okBtn.innerHTML = `<svg aria-hidden="true"><use href="#${(isFp && fpMode === "custom") ? "i-fingerprint" : "i-qr"}"/></svg>${esc(nextTxt)}`;
       }
     };
@@ -3622,15 +4035,29 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
       isAccountEdit: false,
       onSummary: text => {
         latestSummary = text;
-        if (!_uiBusy && $("ui-feedback")) uiEditorNotice(text, false);
+        if (!_uiBusy && $("ui-feedback") && effectiveFor(backendSel.value) !== "bitbrowser") {
+          uiEditorNotice(text, false);
+        }
       },
     });
 
-    _uiGetVal = () => ({
-      browserBackend: backendSel.value,
-      fpMode: effectiveFor(backendSel.value) === "fingerprint_chromium" ? fpMode : "off",
-      choice: picker.getValue(),
-    });
+    _uiGetVal = () => {
+      const eff = effectiveFor(backendSel.value);
+      let resolvedBackend = backendSel.value;
+      let bitId = "";
+      if (eff === "bitbrowser") {
+        const picked = bitPicker.getValue();
+        bitId = picked.profileId;
+        resolvedBackend = `bitbrowser::${picked.profileId}::${picked.profileName}`;
+      }
+      return {
+        browserBackend: resolvedBackend,
+        isBitBrowser: eff === "bitbrowser",
+        bitId,
+        fpMode: eff === "fingerprint_chromium" ? fpMode : "off",
+        choice: eff === "bitbrowser" ? { proxy: "", mode: "direct" } : picker.getValue(),
+      };
+    };
     _uiOpen(
       `配置扫码登录环境 · ${pfName}`,
       domestic
@@ -3643,6 +4070,12 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
         busyText: "准备中",
         noticeText: latestSummary,
         submit: async payload => {
+          if (payload.isBitBrowser) {
+            if (!payload.bitId) {
+              throw new Error("请先选择一个比特浏览器窗口或手动输入窗口 ID");
+            }
+            return;
+          }
           await picker.validateAndCommitCustom(payload.choice);
         },
       },
@@ -3651,8 +4084,8 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
   });
 
   if (!result) return null;
-  preLoginBrowserBackend = result.browserBackend;
-  notifyProxyChoiceRisk(result.choice, pf);
+  preLoginBrowserBackend = result.isBitBrowser ? "bitbrowser" : result.browserBackend;
+  if (!result.isBitBrowser) notifyProxyChoiceRisk(result.choice, pf);
   let fingerprint = "";
   if (result.fpMode === "custom") {
     fingerprint = await configurePreLoginFingerprint(result.browserBackend, pf);
@@ -3666,9 +4099,14 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
 }
 function loginStartUrl(path, proxy, browserBackend) {
   const choice = browserChoiceParts(browserBackend);
-  return path + "?proxy=" + encodeURIComponent(proxy)
+  let url = path + "?proxy=" + encodeURIComponent(choice.backend === "bitbrowser" ? "" : proxy)
     + "&browser_backend=" + encodeURIComponent(choice.backend)
     + "&browser_runtime_id=" + encodeURIComponent(choice.runtimeId);
+  if (choice.backend === "bitbrowser" && choice.externalProfileId) {
+    url += "&external_profile_id=" + encodeURIComponent(choice.externalProfileId)
+      + "&external_profile_name=" + encodeURIComponent(choice.externalProfileName || "");
+  }
+  return url;
 }
 function loginStartOptions(fingerprint) {
   if (!fingerprint || typeof fingerprint !== "object") return { method: "POST" };
@@ -3695,7 +4133,9 @@ function loginEnvironmentText(env) {
   if (!env || !env.backend_label) return "";
   let text = env.backend_label;
   if (env.runtime_version && !text.includes(env.runtime_version)) text += " · " + env.runtime_version;
-  text += env.has_proxy ? " · 账号代理" : " · 本机直连";
+  text += env.browser === "bitbrowser"
+    ? " · 窗口独立代理/指纹"
+    : (env.has_proxy ? " · 账号代理" : " · 本机直连");
   if (env.fallback_reason) text += "（" + env.fallback_reason + "）";
   return text;
 }
@@ -3709,7 +4149,10 @@ function pollLogin(tid) {
       const envText = loginEnvironmentText(res.environment);
       const pxWarn = res.warning || res.environment?.proxy_warning || "";
       const warnHtml = pxWarn ? `<div style="margin-top:6px;color:var(--warn);font-size:12px">⚠️ ${esc(pxWarn)}</div>` : "";
-      if (["opening", "waiting"].includes(res.status) && envText) {
+      if (res.status === "opening") {
+        const label = envText ? ` · <b>${esc(envText)}</b>` : "";
+        $("qrstatus").innerHTML = `${ic("i-refresh")} 正在启动浏览器窗口${label}<br>${esc(res.hint || "正在拉起独立窗口，请稍候…")}${warnHtml}`;
+      } else if (res.status === "waiting" && envText) {
         $("qrstatus").innerHTML = `${ic("i-eye")} 浏览器已打开 · <b>${esc(envText)}</b><br>请在可见窗口完成登录。${warnHtml}`;
       }
       if (res.status === "verification") {
@@ -3776,8 +4219,10 @@ async function startXhsLogin() {
     if (res.reused) {
       $("qrstatus").innerHTML = `${ic("i-eye")} <b>已有小红书扫码窗口</b>，已尝试切换到前台，请直接在该窗口继续。`;
       toast("已有扫码窗口，已切换到前台", "info");
+    } else if (browserChoiceParts(browserBackend).backend === "bitbrowser") {
+      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在调用比特浏览器打开窗口…</b><br>首次启动新内核或代理测速可能需要 10~90 秒，窗口拉起后会自动打开小红书页面。`;
     } else {
-      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书官网首页已用系统 Chrome 打开</b>，请在窗口中点击「登录」并使用小红书 App 扫码。<br>如出现平台安全验证，自动任务会暂停，请只在当前窗口按提示完成。<br>主站登录成功后会保存读取登录态并自动关闭窗口。<br>如需发布，请随后单独点击「创作者登录」。`;
+      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在启动小红书登录窗口…</b><br>窗口弹出后请在页面中点击「登录」并使用小红书 App 扫码。`;
     }
     pollLogin(res.task_id);
   } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("小红书登录启动失败:" + e.message, "err"); }
@@ -4622,7 +5067,16 @@ async function refreshAccounts() {
     const proxyWarnDetail = pxWarnings.length
       ? `<div class="ic-text" style="font-size:11px;margin-top:3px;color:var(--warn)">${ic("i-info")}${esc(pxWarnTitle)}</div>`
       : "";
-    const proxyLine = a.has_proxy
+    const isBitBrowser = a.browser_backend === "bitbrowser";
+    const bitShortId = typeof bitbrowserShortId === "function"
+      ? bitbrowserShortId(a.external_profile_id)
+      : String(a.external_profile_id || "");
+    const bitDisplayName = (a.external_profile_name && a.external_profile_name !== a.external_profile_id)
+      ? a.external_profile_name
+      : (bitShortId || "已绑定");
+    const proxyLine = isBitBrowser
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">网络与代理 <span class="pill active">比特浏览器窗口托管</span>（${esc(bitDisplayName)}）</div>`
+      : a.has_proxy
       ? `<div class="mut" style="font-size:11px;margin-top:2px">代理 <code>${esc(a.proxy)}</code> <span class="pill ${pxCls}">${pxText[a.proxy_status] || a.proxy_status}</span> ${sharedBadge}</div>${proxyWarnDetail}`
       : `<div class="ic-text" style="font-size:11px;margin-top:2px;color:var(--warn)">${ic("i-info")}${esc(pxWarnTitle || "未配置代理（当前走本机直连；不拦截任务，同平台多账号建议配置独立代理防关联）")}</div>`;
     const browserLine = a.environment
@@ -4630,15 +5084,19 @@ async function refreshAccounts() {
       : "";
     const fingerprintPlace = [a.fingerprint_country, a.fingerprint_region, a.fingerprint_city]
       .filter(Boolean).join(" · ");
-    const fingerprintLine = a.fingerprint_ip
+    const fingerprintLine = isBitBrowser
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">指纹与 WebRTC <span class="pill active">比特浏览器内核托管</span> · ID <code title="${esc(a.external_profile_id || "")}">${esc(bitShortId || "-")}</code></div>`
+      : a.fingerprint_ip
       ? `<div class="mut" style="font-size:11px;margin-top:2px">指纹 ${esc(a.fingerprint_id || "-")} · IP ${esc(a.fingerprint_ip)} · ${esc(fingerprintPlace || a.fingerprint_timezone || "未知地区")}${a.exit_ip && !a.fingerprint_ip_matches_exit ? ' <span class="pill invalid">与当前出口不一致</span>' : ""}</div>`
       : `<div class="mut" style="font-size:11px;margin-top:2px">指纹尚未按出口 IP 生成</div>`;
-    const isolationLine = a.profile_isolated
+    const isolationLine = isBitBrowser
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境隔离 <span class="pill active" title="${esc(a.external_profile_id || "")}">比特浏览器独立窗口 ${esc(bitDisplayName)}</span></div>`
+      : a.profile_isolated
       ? `<div class="mut" style="font-size:11px;margin-top:2px">环境隔离 <span class="pill active">独立 Profile ${esc(a.profile_isolation_id || "")}</span></div>`
       : `<div class="ic-text" style="font-size:11px;margin-top:2px;color:var(--danger)">${ic("i-info")}环境隔离异常：Profile 与其他账号重复或尚未分配</div>`;
     const environmentCheck = a.environment_check;
     const checkLine = environmentCheck && environmentCheck.enabled
-      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境体检 <span class="pill ${environmentCheck.required ? "pending" : "active"}">${environmentCheck.required ? "待打开" : "已提示"}</span>${environmentCheck.last_opened_at ? ` · ${new Date(environmentCheck.last_opened_at).toLocaleString()}` : " · 新环境首次启动自动打开"}</div>`
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境体检 <span class="pill ${environmentCheck.required ? "pending" : "active"}">${environmentCheck.required ? "待打开" : (isBitBrowser ? "可手动体检" : "已提示")}</span>${environmentCheck.last_opened_at ? ` · ${new Date(environmentCheck.last_opened_at).toLocaleString()}` : (isBitBrowser ? " · 支持随时打开 BrowserScan 自检" : " · 新环境首次启动自动打开")}</div>`
       : "";
     const reloginButton = isXhs && !a.has_read_login
       ? `<button class="sm warning-action" onclick="relogin(${a.id},'read')">补读取登录</button>`
@@ -4656,7 +5114,7 @@ async function refreshAccounts() {
           <div>
             <button type="button" class="wb-account-name" data-account-detail="${a.id}" aria-haspopup="dialog">${esc(a.nickname || "未命名账号")}${ic("i-next")}</button>
             <div class="wb-account-meta">${idline || `账号 #${a.id}`} · ${a.monitor_count || 0} 个监控</div>
-            <div class="wb-account-pills">${pill}${!a.has_proxy ? directPill : `<span class="pill ${pxCls}">${pxText[a.proxy_status] || "代理状态未知"}</span>${sharedBadge}`}</div>
+            <div class="wb-account-pills">${pill}${isBitBrowser ? `<span class="pill active" title="网络与硬件指纹由比特浏览器独立窗口托管（ID: ${esc(a.external_profile_id || "-")}）">比特浏览器 · ${esc(bitDisplayName)}</span>` : (!a.has_proxy ? directPill : `<span class="pill ${pxCls}">${pxText[a.proxy_status] || "代理状态未知"}</span>${sharedBadge}`)}</div>
           </div>
         </div>
         <div data-account-info hidden><div class="wb-inspector-block"><h3>账号资料</h3><p>${idline}</p><p>${esc(detail)}</p></div>
@@ -7316,28 +7774,92 @@ async function setBrowserBackend(id) {
     return;
   }
   const isXhs = account.platform === "xhs";
-  const options = browserChoiceOptions(catalog, { localOnly: false });
-  const currentChoice = account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
-    ? `fingerprint_chromium::${account.browser_runtime_id}`
-    : (account.browser_backend || (isXhs ? "local" : "default"));
-  const selected = await uiSelect({
-    title: "账号浏览器环境",
-    hint: isXhs
-      ? `${account.nickname} · 单号推荐系统 Chrome/CDP；同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
-      : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
-    options,
-    value: currentChoice,
+  const options = browserChoiceOptions(catalog, { localOnly: false, includeBitbrowser: true });
+  const currentChoice = account.browser_backend === "bitbrowser"
+    ? "bitbrowser"
+    : account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
+      ? `fingerprint_chromium::${account.browser_runtime_id}`
+      : (account.browser_backend || "default");
+
+  const payload = await new Promise(resolve => {
+    _uiResolve = resolve; _uiCancelVal = null;
+    $("ui-body").innerHTML = `
+      <div class="prelogin-section">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>浏览器内核 / 外部环境</span></span>
+        </div>
+        <select id="acc-be-select" style="width:100%" aria-label="浏览器内核">
+          ${options.map(o => `<option value="${esc(o.value)}"${o.value === currentChoice ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="prelogin-section" id="acc-be-bit-box" hidden style="margin-bottom:0">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>绑定比特浏览器窗口</span></span>
+          <span class="mut" style="font-size:11px">小红书读写将自动走比特浏览器通道</span>
+        </div>
+        <div id="acc-be-bit-mount"></div>
+      </div>`;
+    const sel = $("acc-be-select");
+    const bitBox = $("acc-be-bit-box");
+    enhanceSelect(sel);
+
+    const bitPicker = mountBitbrowserPickerControl($("acc-be-bit-mount"), {
+      platform: account.platform,
+      excludeAccountId: account.id,
+      initialProfileId: account.external_profile_id || "",
+      initialProfileName: account.external_profile_name || "",
+      onSummary: text => {
+        if (!_uiBusy && $("ui-feedback") && browserChoiceParts(sel.value).backend === "bitbrowser") {
+          uiEditorNotice(text, false);
+        }
+      },
+    });
+
+    const syncBitBox = () => {
+      const isBit = browserChoiceParts(sel.value).backend === "bitbrowser";
+      bitBox.hidden = !isBit;
+      if (isBit) {
+        bitPicker.ensureLoaded();
+        bitPicker.emitSummary();
+      } else if (!$("ui-feedback")?.hidden && !_uiBusy && $("ui-feedback")) {
+        uiEditorNotice("", false);
+      }
+    };
+    sel.addEventListener("change", syncBitBox);
+
+    _uiGetVal = () => {
+      const choice = browserChoiceParts(sel.value);
+      const picked = choice.backend === "bitbrowser" ? bitPicker.getValue() : { profileId: "", profileName: "" };
+      return {
+        browser_backend: choice.backend,
+        browser_runtime_id: choice.runtimeId,
+        external_profile_id: picked.profileId,
+        external_profile_name: picked.profileName,
+      };
+    };
+    _uiOpen(
+      "账号浏览器环境",
+      isXhs
+        ? `${account.nickname} · 单号推荐系统 Chrome/CDP；多号推荐 Fingerprint Chromium 或绑定比特浏览器独立窗口。`
+        : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
+      {
+        okText: "保存切换",
+        wide: true,
+        submit: async val => {
+          if (val.browser_backend === "bitbrowser" && !val.external_profile_id) {
+            throw new Error("请先选择或填写一个比特浏览器窗口 ID");
+          }
+        },
+      },
+    );
+    syncBitBox();
   });
-  if (selected === null) return;
+  if (!payload) return;
   try {
-    const choice = browserChoiceParts(selected);
     const result = await api(`/api/accounts/${id}/browser-backend`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        browser_backend: choice.backend,
-        browser_runtime_id: choice.runtimeId,
-      }),
+      body: JSON.stringify(payload),
     });
     toast("浏览器环境已切换：" + loginEnvironmentText(result.environment), "ok");
     refreshAccounts();
@@ -7347,7 +7869,177 @@ async function setBrowserBackend(id) {
   }
 }
 
+let BITBROWSER_PROFILES = [];
+async function refreshBitbrowserPanel() {
+  const urlInput = $("bitbrowser-api-url");
+  if (!urlInput) return;
+  try {
+    const cfg = await api("/api/external-browsers/bitbrowser/config");
+    urlInput.value = cfg.api_url || "http://127.0.0.1:54345";
+    const keyInput = $("bitbrowser-api-key");
+    if (keyInput) {
+      keyInput.value = "";
+      keyInput.placeholder = cfg.api_key_set ? "已保存 Token（留空保持不变）" : "未开启接口 Token 校验可留空";
+    }
+    const closeIdle = $("bitbrowser-close-idle");
+    if (closeIdle) closeIdle.checked = cfg.close_on_idle !== false;
+  } catch (e) {
+    // 忽略初始化读取失败，保持默认值
+  }
+}
+
+async function saveBitbrowserConfig() {
+  const button = evtBtn();
+  const apiUrl = ($("bitbrowser-api-url") || {}).value || "";
+  const apiKey = ($("bitbrowser-api-key") || {}).value || "";
+  const closeIdle = Boolean(($("bitbrowser-close-idle") || {}).checked);
+  await withBusy(button, "保存中", async () => {
+    try {
+      await api("/api/external-browsers/bitbrowser/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: apiUrl.trim(),
+          api_key: apiKey.trim() || null,
+          close_on_idle: closeIdle,
+        }),
+      });
+      toast("比特浏览器配置已保存", "ok");
+      await refreshBitbrowserPanel();
+    } catch (e) {
+      toast("保存失败：" + e.message, "err");
+    }
+  });
+}
+
+async function testBitbrowserConnection() {
+  const button = evtBtn();
+  const pill = $("bitbrowser-status-pill");
+  const apiUrl = ($("bitbrowser-api-url") || {}).value || "";
+  const apiKey = ($("bitbrowser-api-key") || {}).value || "";
+  await withBusy(button, "检测中", async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: apiUrl.trim() || null,
+          api_key: apiKey.trim() || null,
+        }),
+      });
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = "已连接";
+      }
+      toast(res.message || "比特浏览器 Local API 连接正常", "ok");
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "未连接";
+      }
+      toast("检测失败：" + e.message, "err", 7000);
+    }
+  });
+}
+
+function renderBitbrowserProfiles() {
+  const table = $("bitbrowser-profiles-table");
+  if (!table) return;
+  const query = String(($("bitbrowser-profile-search") || {}).value || "").trim().toLowerCase();
+  const rows = BITBROWSER_PROFILES
+    .map(item => ({ item, meta: bitbrowserProfileDisplay(item) }))
+    .filter(({ meta }) => !query || meta.searchHay.includes(query));
+  table.querySelector("tbody").innerHTML = rows.map(({ item, meta }) => {
+    const boundHtml = (item.bound_accounts || []).map(
+      b => `<span class="pill active" style="margin-right:4px">${esc((typeof PF_NAME !== "undefined" && PF_NAME[b.platform]) || b.platform)} · ${esc(b.nickname)}</span>`
+    ).join("");
+    const safeId = esc(meta.pid);
+    const showSeq = meta.seq && !meta.title.includes(`#${meta.seq}`);
+    const netText = [meta.ipCountry, meta.proxyLabel || meta.ip].filter(Boolean).join(" · ") || "代理由窗口内配置";
+    return `<tr>
+      <td>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${showSeq ? `<span class="pill bare" style="font-family:var(--mono);font-size:11px">#${esc(meta.seq)}</span>` : ""}
+          <b>${esc(meta.title)}</b>
+          <code style="font-size:11px" title="${safeId}">${esc(meta.shortId)}</code>
+        </div>
+        ${meta.remark && meta.remark !== meta.title ? `<div class="mut" style="font-size:11px;margin-top:2px">${esc(meta.remark)}</div>` : ""}
+        ${boundHtml ? `<div style="margin-top:4px">${boundHtml}</div>` : ""}
+      </td>
+      <td>
+        <div style="font-size:12px">${esc(meta.groupName || "默认分组")}</div>
+        <div class="mut" style="font-size:11px;margin-top:2px">${esc(netText)}</div>
+      </td>
+      <td class="acttd">
+        <button type="button" class="ghost sm" data-bit-import-id="${safeId}" data-bit-import-name="${esc(meta.saveName)}" onclick="importBitbrowserAccount(this.dataset.bitImportId, this.dataset.bitImportName, this)">${ic("i-plus")}免扫码导入</button>
+      </td>
+    </tr>`;
+  }).join("") || empty(3, "未匹配到比特浏览器窗口", "i-inbox", "请确认比特浏览器已创建窗口或清空搜索词");
+}
+
+async function loadBitbrowserProfiles({ silent = false } = {}) {
+  const button = silent ? null : evtBtn();
+  const wrap = $("bitbrowser-profiles-wrap");
+  const pill = $("bitbrowser-status-pill");
+  const pfSel = $("bitbrowser-import-platform");
+  if (!silent && pfSel && typeof PLATFORM === "string" && [...pfSel.options].some(o => o.value === PLATFORM)) {
+    pfSel.value = PLATFORM;
+  }
+  const run = async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/profiles?page=1&page_size=100");
+      BITBROWSER_PROFILES = res.profiles || [];
+      if (wrap) wrap.hidden = false;
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = `已连接 · ${BITBROWSER_PROFILES.length} 个窗口`;
+      }
+      renderBitbrowserProfiles();
+      if (!silent) toast(`已读取 ${BITBROWSER_PROFILES.length} 个比特浏览器窗口`, "ok");
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "连接失败";
+      }
+      if (!silent) toast("拉取比特浏览器窗口失败：" + e.message, "err", 7000);
+    }
+  };
+  if (button) await withBusy(button, "拉取中", run);
+  else await run();
+}
+
+async function importBitbrowserAccount(profileId, profileName, button) {
+  const pfSel = $("bitbrowser-import-platform");
+  const roleSel = $("bitbrowser-import-role");
+  const platform = (pfSel && pfSel.value) || (typeof PLATFORM === "string" ? PLATFORM : "xhs");
+  const accountRole = (roleSel && roleSel.value) || "publish";
+  await withBusy(button || evtBtn(), "导入中", async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/import-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profile_id: profileId,
+          profile_name: profileName || "",
+          platform,
+          account_role: accountRole,
+        }),
+      });
+      const acc = res.account || {};
+      toast(`已免扫码导入比特浏览器账号：${acc.nickname || profileId}`, "ok", 6000);
+      await Promise.all([
+        refreshAccounts(),
+        loadBitbrowserProfiles({ silent: true }),
+      ]);
+      window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    } catch (e) {
+      toast("导入失败：" + e.message, "err", 8000);
+    }
+  });
+}
+
 async function refreshBrowserRuntimes() {
+  refreshBitbrowserPanel();
   const table = $("runtime-table");
   if (!table) return;
   try {
@@ -7371,6 +8063,7 @@ async function refreshBrowserRuntimes() {
           </div>
           <div class="mut" style="font-size:11px;margin-top:3px">版本 ${esc(runtime.version || "未知")} · ${esc(runtime.runtime_id)}</div>
           <div class="mut" style="font-size:11px;margin-top:3px;word-break:break-all"><code>${esc(runtime.executable_path)}</code></div>
+          ${runtime.compat_note ? `<div style="font-size:11px;margin-top:3px;color:var(--warn,#d97706)">${esc(runtime.compat_note)}</div>` : ""}
           ${runtime.last_error ? `<div style="font-size:11px;margin-top:3px;color:var(--danger)">${esc(runtime.last_error)}</div>` : ""}
         </td>
         <td class="acttd">
@@ -7433,8 +8126,12 @@ async function testBrowserRuntime(runtimeId) {
   await withBusy(button, "测试中", async () => {
     try {
       const result = await api(`/api/browser-runtimes/${encodeURIComponent(runtimeId)}/test`, { method: "POST" });
-      toast(`内核启动正常：${result.user_agent || runtimeId}`, "ok", 7000);
-    } catch (e) { toast("内核测试失败：" + e.message, "err", 7000); }
+      const readback = result.canvas_readback_ok
+        ? (result.webgl_readback_ok === false ? "Canvas 正常 / WebGL 受限" : "Canvas/WebGL 读回正常")
+        : "Canvas 读回异常";
+      const extras = [readback, result.compat_note || ""].filter(Boolean).join(" · ");
+      toast(`内核启动正常（${extras}）：${result.user_agent || runtimeId}`, "ok", 8000);
+    } catch (e) { toast("内核测试失败：" + e.message, "err", 8000); }
     await refreshBrowserRuntimes();
   });
 }
@@ -7477,7 +8174,10 @@ async function deleteBrowserRuntime(runtimeId) {
 function uiFingerprintEditor(account, fp, options = {}) {
   const preLogin = Boolean(options.preLogin);
   const disabled = new Set(fp.disable_spoofing || []);
-  const runtimeVersion = String((account.environment || {}).runtime_version || "");
+  const env = account.environment || {};
+  const compatDisabled = new Set(fp.compat_auto_disable_spoofing || env.compat_auto_disable_spoofing || []);
+  const compatNote = String(fp.compat_note || env.compat_note || "");
+  const runtimeVersion = String(env.runtime_version || fp.runtime_version || "");
   const runtimeMajor = Number(runtimeVersion.split(".")[0]) || 0;
   const gpuCustomSupported = runtimeMajor >= 139 && runtimeMajor < 144;
   const modeButtons = (name, options, current) => `<div class="fp-segment" data-fp-mode="${esc(name)}" role="group">` +
@@ -7488,7 +8188,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
     const options = [{ value: "random", label: "随机" }];
     if (custom) options.push({ value: "custom", label: "自定义", disabled: !gpuCustomSupported });
     options.push({ value: "off", label: "关闭" });
-    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>每个账号使用稳定且不同的取值</span></div>${modeButtons(name, options, current)}</div>`;
+    const desc = (name === "canvas" && compatDisabled.has("canvas"))
+      ? "当前 150 内核已自动启用防崩保护（启动时自动附加 --disable-spoofing=canvas）"
+      : "每个账号使用稳定且不同的取值";
+    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>${esc(desc)}</span></div>${modeButtons(name, options, current)}</div>`;
   };
   const platformMode = fp.platform ? "custom" : "auto";
   const brandMode = fp.brand ? "custom" : "auto";
@@ -7509,6 +8212,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div><span>设备类型</span><b>桌面设备</b></div>
           <div><span>指纹编号</span><b>${esc(fp.fingerprint_id || "-")}</b></div>
         </div>
+        ${compatNote ? `<div class="hint" style="margin:0 0 12px">${esc(compatNote)}</div>` : ""}
         <div class="fp-settings">
           <div class="fp-config-row"><div><b>操作系统</b><span>影响 navigator.platform 与 Client Hints</span></div>${modeButtons("platform", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], platformMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="platform">
@@ -7518,7 +8222,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div class="fp-config-row"><div><b>浏览器品牌与版本</b><span>影响 User-Agent 与 UA Data</span></div>${modeButtons("brand", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], brandMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="brand">
             <div class="form-field"><label for="fp-edit-brand">浏览器品牌</label><input id="fp-edit-brand" value="${esc(fp.brand || "")}" placeholder="Chrome / Edge"></div>
-            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 148.0.0.0"></div>
+            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 150.0.0.0"></div>
           </div>
           ${fp.actual_ua ? `<div class="fp-readonly"><span>User Agent</span><code>${esc(fp.actual_ua)}</code></div>` : ""}
           <div class="fp-config-row"><div><b>语言</b><span>可跟随来源 IP 自动匹配</span></div>${modeButtons("language", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.language_mode || "auto")}</div>
@@ -7528,7 +8232,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           </div>
           <div class="fp-config-row"><div><b>时区</b><span>可跟随来源 IP 匹配 IANA 时区</span></div>${modeButtons("timezone", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.timezone_mode || "auto")}</div>
           <div class="fp-mode-fields" data-fp-custom="timezone"><div class="form-field"><label for="fp-edit-timezone">IANA 时区</label><input id="fp-edit-timezone" value="${esc(fp.timezone || "Asia/Shanghai")}"></div></div>
-          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露本机 IP</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
+          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露真实 IP（推荐）；禁用模式同时屏蔽页面 WebRTC 与设备枚举接口</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"disable",label:"禁用"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
           <div class="fp-config-row"><div><b>地理位置权限</b><span>控制网站读取浏览器定位的权限</span></div>${modeButtons("geo-permission", [{value:"ask",label:"询问"},{value:"allow",label:"允许"},{value:"deny",label:"禁止"}], fp.geolocation_permission || "allow")}</div>
           <div class="fp-config-row"><div><b>地理位置数据</b><span>可跟随来源 IP 自动生成坐标</span></div>${modeButtons("location", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.location_mode || "auto")}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="location">
@@ -7666,6 +8370,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
 async function manageFingerprint(id) {
   const account = findAnyAccount(id);
   if (!account) return;
+  if (account.browser_backend === "bitbrowser") {
+    toast("该账号已绑定比特浏览器独立窗口，硬件指纹与 WebRTC 由比特浏览器内核托管，请在比特浏览器客户端中修改窗口配置", "info", 6000);
+    return;
+  }
   let current;
   try { current = await api(`/api/accounts/${id}/fingerprint`); }
   catch (e) { toast("读取指纹失败:" + e.message, "err"); return; }
@@ -8419,14 +9127,14 @@ async function delAccount(id) {
 // ─── API 兼容矩阵 / 多账号环境隔离 ───
 let TRANSPORT_MATRIX = null;
 function transportModeLabel(mode) {
-  return ({ api: "API 直连", browser: "浏览器", hybrid: "API / CLI → 浏览器回退",
-    cli: "官方 CLI", auto: "原生协议优先", protocol: "仅原生协议",
+  return ({ api: "API 直连", browser: "浏览器", hybrid: "API → 浏览器回退",
+    auto: "原生协议优先", protocol: "仅原生协议",
     manual: "人工草稿", unavailable: "当前不可用", deferred: "已暂缓" })[mode] || mode || "未知";
 }
 function transportModeTag(mode) {
   const safe = ["api", "browser", "hybrid", "manual", "unavailable", "deferred"].includes(mode)
     ? mode
-    : (mode === "cli" ? "api" : "manual");
+    : "manual";
   return `<span class="transport-mode ${safe}">${esc(transportModeLabel(mode))}</span>`;
 }
 function transportSupportTag(enabled, label) {
@@ -10294,14 +11002,6 @@ const CreatorHubDouyinCli = (() => {
     authPollingInFlight = false;
   }
 
-  function modeChipText(mode, enabled, flagOn) {
-    if (!enabled || !flagOn) return "未启用（浏览器）";
-    if (mode === "cli") return "仅官方 CLI";
-    if (mode === "hybrid") return "官方 CLI 优先";
-    if (mode === "api") return "网页 API";
-    return "仅浏览器（需切换）";
-  }
-
   function updateStep(stepIdx, statusClass, numText, descText) {
     const box = $(`dy-cli-step-${stepIdx}`);
     const num = $(`dy-cli-step-${stepIdx}-num`);
@@ -10320,18 +11020,11 @@ const CreatorHubDouyinCli = (() => {
     const installed = Boolean(data.installed);
     const enabled = Boolean(cfg.enabled);
     const authCount = Number(data.authorized_count || 0);
-    const pubMode = String(cfg.douyin_publish_mode || "browser");
-    const writeMode = String(cfg.douyin_write_mode || "browser");
-    const pubActive = enabled && cfg.use_for_publish !== false && (pubMode === "hybrid" || pubMode === "cli");
-    const cmtActive = enabled && cfg.use_for_comments_write !== false && (writeMode === "hybrid" || writeMode === "cli");
-    const anyReadActive = enabled && (
-      cfg.use_for_comments_read !== false
-      || cfg.use_for_account_works !== false
-      || cfg.use_for_search !== false
-      || cfg.use_for_health !== false
-      || cfg.use_for_transcript !== false
-    );
-    const needsPolicyUpgrade = installed && authCount > 0 && (!enabled || (!pubActive && !cmtActive));
+    const worksOn = cfg.use_for_account_works !== false;
+    const transcriptOn = cfg.use_for_transcript !== false;
+    const worksActive = enabled && worksOn;
+    const transcriptActive = enabled && transcriptOn;
+    const anyReadActive = worksActive || transcriptActive;
 
     // 1. 三步进度条
     updateStep(
@@ -10346,17 +11039,22 @@ const CreatorHubDouyinCli = (() => {
       authCount > 0 ? "✓" : "2",
       authCount > 0 ? `已有 ${authCount} 个抖音号授权` : "点击账号右侧「扫码授权」"
     );
+    const step3Desc = !enabled
+      ? "总开关未开启"
+      : (worksActive && transcriptActive)
+        ? "作品同步与文案直取已开启"
+        : worksActive
+          ? "已开启本账号作品同步"
+          : transcriptActive
+            ? "已开启视频文案直取"
+            : "未勾选任何加速场景";
     updateStep(
       3,
-      (enabled && (pubActive || cmtActive || anyReadActive) && !needsPolicyUpgrade)
+      (enabled && anyReadActive && authCount > 0)
         ? "is-done"
         : (installed && authCount > 0 ? "is-warn" : ""),
-      (enabled && !needsPolicyUpgrade && authCount > 0) ? "✓" : "3",
-      !enabled
-        ? "总开关未开启"
-        : (pubActive || cmtActive)
-          ? `${pubActive ? "投稿" : ""}${pubActive && cmtActive ? "与" : ""}${cmtActive ? "评论" : ""}已走官方 CLI`
-          : "发布与评论仍为仅浏览器"
+      (enabled && anyReadActive && authCount > 0) ? "✓" : "3",
+      step3Desc
     );
 
     // 2. 顶部环境状态条
@@ -10366,12 +11064,12 @@ const CreatorHubDouyinCli = (() => {
     const installBtn = $("dy-cli-install-btn");
 
     if (badge) {
-      if (installed && enabled && authCount > 0 && !needsPolicyUpgrade) {
+      if (installed && enabled && authCount > 0 && anyReadActive) {
         badge.className = "pill active";
         badge.textContent = `已生效 · ${authCount} 号已授权`;
-      } else if (installed && needsPolicyUpgrade) {
+      } else if (installed && authCount > 0 && (!enabled || !anyReadActive)) {
         badge.className = "pill pending";
-        badge.textContent = `待开启推荐策略`;
+        badge.textContent = "已授权 · 待开启场景";
       } else if (installed && enabled) {
         badge.className = "pill downloading";
         badge.textContent = "已启用 · 待扫码授权";
@@ -10411,37 +11109,14 @@ const CreatorHubDouyinCli = (() => {
       }
     }
 
-    // 3. 智能推荐横幅
-    const recBanner = $("dy-cli-recommend-banner");
-    if (recBanner) {
-      recBanner.hidden = !needsPolicyUpgrade;
-      if (needsPolicyUpgrade) {
-        const titleEl = $("dy-cli-recommend-title");
-        const descEl = $("dy-cli-recommend-desc");
-        if (titleEl) {
-          titleEl.textContent = !enabled
-            ? "账号已就绪，开启推荐配置即可生效"
-            : "就差最后一步：将发布与评论切换为官方 CLI 优先";
-        }
-        if (descEl) {
-          descEl.textContent = `已有 ${authCount} 个抖音号完成授权，但当前发布策略为「${pubMode === "browser" ? "仅浏览器" : pubMode}」、评论策略为「${writeMode === "browser" ? "仅浏览器" : writeMode}」。点击一键切换为「官方 CLI 优先（图文/草稿或失败自动回退浏览器）」。`;
-        }
-      }
-    }
-
-    // 4. 场景开关卡片
+    // 3. 场景开关卡片
     const setChecked = (id, val) => {
       const el = $(id);
       if (el) el.checked = Boolean(val);
     };
     setChecked("dy-cli-enabled", enabled);
-    setChecked("dy-cli-cap-publish", pubActive);
-    setChecked("dy-cli-cap-cmt-write", cmtActive);
-    setChecked("dy-cli-cap-cmt-read", cfg.use_for_comments_read !== false);
-    setChecked("dy-cli-cap-works", cfg.use_for_account_works !== false);
-    setChecked("dy-cli-cap-search", cfg.use_for_search !== false);
-    setChecked("dy-cli-cap-health", cfg.use_for_health !== false);
-    setChecked("dy-cli-cap-transcript", cfg.use_for_transcript !== false);
+    setChecked("dy-cli-cap-works", worksOn);
+    setChecked("dy-cli-cap-transcript", transcriptOn);
 
     const setCardState = (cardId, tagId, on, labelText) => {
       const c = $(cardId);
@@ -10449,19 +11124,12 @@ const CreatorHubDouyinCli = (() => {
       if (c) c.classList.toggle("is-on", Boolean(on));
       if (t) t.textContent = labelText;
     };
-    setCardState("dy-cli-card-publish", "dy-cli-tag-publish", pubActive, modeChipText(pubMode, enabled, cfg.use_for_publish !== false));
-    setCardState("dy-cli-card-cmt-write", "dy-cli-tag-cmt-write", cmtActive, modeChipText(writeMode, enabled, cfg.use_for_comments_write !== false));
-    setCardState("dy-cli-card-cmt-read", "dy-cli-tag-cmt-read", enabled && cfg.use_for_comments_read !== false, enabled && cfg.use_for_comments_read !== false ? "CLI 优先" : "未启用");
-    setCardState("dy-cli-card-works", "dy-cli-tag-works", enabled && cfg.use_for_account_works !== false, enabled && cfg.use_for_account_works !== false ? "CLI 优先" : "未启用");
-    setCardState("dy-cli-card-search", "dy-cli-tag-search", enabled && cfg.use_for_search !== false, enabled && cfg.use_for_search !== false ? "V3 搜索" : "未启用");
-    setCardState("dy-cli-card-health", "dy-cli-tag-health", enabled && cfg.use_for_health !== false, enabled && cfg.use_for_health !== false ? "免浏览器" : "未启用");
-    setCardState("dy-cli-card-transcript", "dy-cli-tag-transcript", enabled && cfg.use_for_transcript !== false, enabled && cfg.use_for_transcript !== false ? "免 ASR 加速" : "未启用");
+    setCardState("dy-cli-card-works", "dy-cli-tag-works", worksActive, worksActive ? "CLI 优先" : "未启用");
+    setCardState("dy-cli-card-transcript", "dy-cli-tag-transcript", transcriptActive, transcriptActive ? "免 ASR 加速" : "未启用");
 
-    // 5. 高级表单同步
+    // 4. 高级表单同步
     if ($("dy-cli-path")) $("dy-cli-path").value = cfg.binary_path || "";
     if ($("dy-cli-timeout")) $("dy-cli-timeout").value = String(cfg.timeout_seconds || 120);
-    if ($("dy-cli-pub-mode") && cfg.douyin_publish_mode) $("dy-cli-pub-mode").value = cfg.douyin_publish_mode;
-    if ($("dy-cli-write-mode") && cfg.douyin_write_mode) $("dy-cli-write-mode").value = cfg.douyin_write_mode;
     if (typeof csSyncAll === "function") csSyncAll();
 
     renderAccounts(Array.isArray(data.accounts) ? data.accounts : [], installed);
@@ -10591,18 +11259,14 @@ const CreatorHubDouyinCli = (() => {
       const oidText = acc.cli_open_id ? ` · OpenID ${acc.cli_open_id.slice(0, 12)}…` : "";
       const caps = acc.cli_capabilities || {};
       const capLabels = [
-        ["publish", "视频投稿"],
-        ["comment_write", "发评论"],
-        ["comment_read", "读评论"],
-        ["search", "关键词搜索"],
-        ["video_text", "文案直取"],
         ["video_list", "作品列表"],
+        ["video_text", "文案直取"],
       ];
       const capHtml = ok
         ? capLabels.map(([k, lb]) =>
           `<span class="dy-cli-cap-chip${caps[k] ? "" : " is-off"}">${caps[k] ? "✓" : "–"} ${esc(lb)}</span>`
         ).join("")
-        : `<span class="mut" style="font-size:12px">点击右侧「扫码授权」后自动解锁视频投稿、评论与文案直取</span>`;
+        : `<span class="mut" style="font-size:12px">点击右侧「扫码授权」后自动解锁本账号作品同步与视频文案直取</span>`;
 
       const disableAttr = installed ? "" : "disabled";
       const actionsHtml = ok
@@ -10693,21 +11357,9 @@ const CreatorHubDouyinCli = (() => {
   }
 
   async function onMasterToggle(checked) {
-    const cfg = state?.config || {};
-    const patch = { enabled: Boolean(checked) };
-    if (checked) {
-      if ((cfg.douyin_publish_mode || "browser") === "browser") {
-        patch.douyin_publish_mode = "hybrid";
-        patch.use_for_publish = true;
-      }
-      if ((cfg.douyin_write_mode || "browser") === "browser") {
-        patch.douyin_write_mode = "hybrid";
-        patch.use_for_comments_write = true;
-      }
-    }
     await patchConfig(
-      patch,
-      checked ? "已开启抖音官方 CLI（默认优先走 CLI，失败自动回退浏览器）" : "已关闭抖音官方 CLI 通道"
+      { enabled: Boolean(checked) },
+      checked ? "已开启抖音官方 CLI（作品同步与文案直取优先走官方 CLI，未命中自动回退）" : "已关闭抖音官方 CLI 通道"
     );
   }
 
@@ -10717,51 +11369,18 @@ const CreatorHubDouyinCli = (() => {
     if (on && !state?.config?.enabled) {
       patch.enabled = true;
     }
-    if (scene === "publish") {
-      patch.use_for_publish = on;
-      patch.douyin_publish_mode = on ? "hybrid" : "browser";
-    } else if (scene === "comment_write") {
-      patch.use_for_comments_write = on;
-      patch.douyin_write_mode = on ? "hybrid" : "browser";
-    } else if (scene === "comment_read") {
-      patch.use_for_comments_read = on;
-    } else if (scene === "works") {
+    if (scene === "works") {
       patch.use_for_account_works = on;
-    } else if (scene === "search") {
-      patch.use_for_search = on;
-    } else if (scene === "health") {
-      patch.use_for_health = on;
     } else if (scene === "transcript") {
       patch.use_for_transcript = on;
+    } else {
+      return;
     }
     const labels = {
-      publish: on ? "视频投稿已切换为官方 CLI 优先" : "视频投稿已切回创作中心浏览器",
-      comment_write: on ? "评论发表已切换为官方 CLI 优先" : "评论发表已切回浏览器模式",
-      comment_read: on ? "已开启作品与全网评论官方 CLI 抓取" : "已关闭作品与全网评论官方 CLI 抓取",
       works: on ? "已开启本账号作品官方 CLI 同步" : "已关闭本账号作品官方 CLI 同步",
-      search: on ? "已开启关键词爆款官方 V3 搜索采集" : "已关闭关键词爆款官方 V3 搜索采集",
-      health: on ? "已开启账号体检与粉丝快照官方 CLI 通道" : "已关闭账号体检官方 CLI 通道",
       transcript: on ? "已开启抖音视频文案快速通道" : "已关闭抖音视频文案快速通道",
     };
     await patchConfig(patch, labels[scene] || "已更新场景设置");
-  }
-
-  async function applyRecommended() {
-    const btn = $("dy-cli-recommend-btn");
-    await withBusy(btn, "应用中…", async () => {
-      await patchConfig({
-        enabled: true,
-        use_for_publish: true,
-        use_for_comments_write: true,
-        use_for_comments_read: true,
-        use_for_account_works: true,
-        use_for_search: true,
-        use_for_health: true,
-        use_for_transcript: true,
-        douyin_publish_mode: "hybrid",
-        douyin_write_mode: "hybrid",
-      }, "已应用推荐配置：官方 CLI 优先，图文/草稿与异常自动回退浏览器");
-    });
   }
 
   async function load({ refresh = false } = {}) {
@@ -10782,15 +11401,7 @@ const CreatorHubDouyinCli = (() => {
       enabled: Boolean($("dy-cli-enabled")?.checked),
       binary_path: String($("dy-cli-path")?.value || "").trim(),
       timeout_seconds: Math.max(15, Math.min(600, Number($("dy-cli-timeout")?.value || 120) || 120)),
-      douyin_publish_mode: String($("dy-cli-pub-mode")?.value || "hybrid"),
-      douyin_write_mode: String($("dy-cli-write-mode")?.value || "hybrid"),
     };
-    if (payload.douyin_publish_mode === "hybrid" || payload.douyin_publish_mode === "cli") {
-      payload.use_for_publish = true;
-    }
-    if (payload.douyin_write_mode === "hybrid" || payload.douyin_write_mode === "cli") {
-      payload.use_for_comments_write = true;
-    }
     const btn = $("dy-cli-save-btn");
     await withBusy(btn, "保存中", async () => {
       await patchConfig(payload, "抖音官方 CLI 高级配置已保存");
@@ -10963,10 +11574,9 @@ const CreatorHubDouyinCli = (() => {
         const res = await api(`/api/douyin/open-cli/accounts/${accountId}/probe`, { method: "POST" });
         probeResults.set(Number(accountId), res);
         if (res.ok) {
-          const nick = res.profile?.nickname ? `「${res.profile.nickname}」` : "";
-          toast(`官方 CLI 实测通过 ✓ ${nick}可正常读取资料、作品与评论`, "ok", 5000);
+          toast("官方 CLI 实测通过 ✓ 可正常读取本账号作品与视频文案", "ok", 5000);
         } else {
-          toast(`官方 CLI 探测未通过：${res.error || res.profile_error || "请查看下方明细"}`, "err", 6500);
+          toast(`官方 CLI 探测未通过：${res.error || res.own_works_error || res.video_text_error || "请查看下方明细"}`, "err", 6500);
         }
         await load();
       } catch (e) {
@@ -11050,7 +11660,6 @@ const CreatorHubDouyinCli = (() => {
     install,
     onMasterToggle,
     onSceneToggle,
-    applyRecommended,
     openAuthModal,
     closeAuthModal,
     copyVerificationUrl,
@@ -12137,15 +12746,25 @@ function collectionProgress(job) {
   const currentFraction = itemTotal && processedKeywords < totalKeywords ? itemIndex / itemTotal : 0;
   return Math.min(100, Math.round((processedKeywords + currentFraction) * 100 / totalKeywords));
 }
+function collectionNeedsVerify(job) {
+  if (!job || !(Number(job.account_id) > 0)) return false;
+  if (job.manual_review_required || job.verification_required) return true;
+  if (!["pending", "partial", "failed"].includes(job.status)) return false;
+  const text = `${job.blocked_signal || ""} ${job.blocked_reason || ""} ${job.error_detail || ""} ${job.error || ""}`.toLowerCase();
+  return /verification_required|checkpoint_required|challenge_required|安全验证|人机验证|滑块|验证码|captcha|verifycenter/.test(text);
+}
 function openCollectionVerifyBrowser(jobId) {
   const job = COLLECTION_JOBS.find(item => item.id === Number(jobId));
-  if (!job || !job.account_id) return;
-  let targetUrl = "";
-  if (job.platform === "douyin" && job.source_type === "keyword") {
+  if (!job || !job.account_id) {
+    toast("该任务未绑定账号，无法打开验证页", "err");
+    return;
+  }
+  let targetUrl = String(job.verify_url || "").trim();
+  if (!targetUrl && job.platform === "douyin" && job.source_type === "keyword") {
     const kw = String(job.current_keyword || (job.keywords && job.keywords[0]) || "").trim();
     if (kw) targetUrl = "https://www.douyin.com/search/" + encodeURIComponent(kw);
   }
-  openAccountBrowser(job.account_id, targetUrl);
+  return openAccountBrowser(job.account_id, targetUrl);
 }
 let COLLECTION_RENDERED_JOB_ID = 0;
 let COLLECTION_RENDERED_SIG = "";
@@ -12280,6 +12899,7 @@ function renderCollectionJobs() {
     const isRunning = job.status === "running";
     const isSelected = !isRunning && selCollection.has(job.id);
     const needsManualClear = !!(job.manual_review_required && Number(job.account_id) > 0);
+    const needsVerify = collectionNeedsVerify(job);
     const errorText = collectionLastError(job);
     const sortLabel = { general: "综合", latest: "最新", most_liked: "最多点赞" }[job.search_sort] || "综合";
     const timeLabel = { all: "不限时间", day: "一天内", week: "一周内", half_year: "半年内" }[job.publish_time] || "不限时间";
@@ -12312,7 +12932,8 @@ function renderCollectionJobs() {
       ${job.error_count ? `<button type="button" class="collection-task-error" onclick="openCollectionResults(${job.id})" title="${esc(errorText)}">${ic("i-info")}<span class="collection-task-error-text">${job.error_count} 条异常 · ${esc(errorText)}</span><span class="collection-task-error-link">查看详情</span></button>` : ""}
       <div class="collection-task-actions" aria-label="任务 ${job.id} 操作">
         <button type="button" class="sm collection-task-primary" onclick="openCollectionResults(${job.id})">${ic("i-eye")}查看结果</button>
-        ${needsManualClear ? `<button type="button" class="ghost sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">打开验证页</button><button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>` : ""}
+        ${needsVerify ? `<button type="button" class="ghost sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">${ic("i-external")}打开验证页</button>` : ""}
+        ${needsManualClear ? `<button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>` : ""}
         ${canEdit ? `<button type="button" class="ghost sm" onclick="editCollection(${job.id})">${ic("i-settings")}编辑</button>` : ""}
         <button type="button" class="ghost sm" onclick="exportCollection(${job.id}, this)"${job.content_count ? "" : " disabled"}>${ic("i-download")}导出</button>
         ${canCancel ? `<button type="button" class="ghost sm" onclick="cancelCollection(${job.id})">${ic("i-x")}取消任务</button>` : ""}
@@ -12553,8 +13174,31 @@ function updateCollectionResultStats(job) {
   $("col-stat-errors").textContent = fmtNum(job.error_count);
   const errorBox = $("collection-results-error");
   const errorText = collectionLastError(job);
-  errorBox.style.display = errorText ? "" : "none";
-  errorBox.textContent = errorText ? `最近异常：${errorText}` : "";
+  const needsManualClear = !!(job.manual_review_required && Number(job.account_id) > 0);
+  const needsVerify = collectionNeedsVerify(job);
+  const isLegacySource = (job.source_type || "keyword") !== "keyword";
+  const canRetry = !isLegacySource && ["done", "partial", "failed", "canceled"].includes(job.status);
+  const bannerText = errorText
+    ? `最近异常：${errorText}`
+    : (needsManualClear ? `当前受阻：${job.blocked_reason || "平台要求人工验证，请先打开验证页完成验证后解除风控继续"}` : "");
+  errorBox.style.display = bannerText ? "" : "none";
+  if (bannerText) {
+    const actions = [];
+    if (needsVerify) {
+      actions.push(`<button type="button" class="sm" onclick="openCollectionVerifyBrowser(${job.id})" title="直接打开对应搜索/站点页面检查并完成验证">${ic("i-external")}打开验证页</button>`);
+    }
+    if (needsManualClear) {
+      actions.push(`<button type="button" class="ghost sm" onclick="clearRiskAccount(${job.account_id})" title="确认验证已完成或无需验证后，解除风控并立即恢复任务">解除风控继续</button>`);
+    } else if (needsVerify && canRetry) {
+      actions.push(`<button type="button" class="ghost sm" onclick="retryCollection(${job.id})" title="完成验证后点击继续采集剩余关键词（若验证窗口未关将自动同步登录态并关闭）">${ic("i-play")}续跑</button>`);
+    }
+    setHtmlIfChanged(
+      errorBox,
+      `<div class="collection-error-text">${esc(bannerText)}</div>${actions.length ? `<div class="collection-error-actions">${actions.join("")}</div>` : ""}`,
+    );
+  } else {
+    setHtmlIfChanged(errorBox, "");
+  }
   $("collection-results-title").childNodes[0].nodeValue = `任务 #${job.id} 采集结果 `;
   $("collection-results-sub").textContent = `${job.source_type === "keyword" ? (job.keywords || []).join("、") : (job.source_name || "收藏来源")} · ${collectionStatus(job.status).label}`;
 }
@@ -12898,8 +13542,16 @@ async function cancelCollection(jobId) {
 async function retryCollection(jobId) {
   const btn = evtBtn();
   await withBusy(btn, "提交中", async () => {
-    try { await api(`/api/collections/${jobId}/retry`, { method: "POST" }); toast("任务已重新进入队列，已有结果会自动去重", "ok"); await refreshCollections(); }
-    catch (e) { toast("续跑失败：" + e.message, "err"); }
+    try {
+      const r = await api(`/api/collections/${jobId}/retry`, { method: "POST" });
+      toast(
+        r && r.browser_synced
+          ? "已同步验证窗口登录态，任务已继续排队（已有结果会自动去重）"
+          : "任务已重新进入队列，已有结果会自动去重",
+        "ok",
+      );
+      await refreshCollections();
+    } catch (e) { toast("续跑失败：" + e.message, "err"); }
   });
 }
 async function deleteCollection(jobId) {
@@ -13406,11 +14058,78 @@ function renderInlineDownloadProgHtml(recordId, downloadStatus = "", liveTask = 
   return `<div class="dl-inline-prog">${bar}<div class="dl-inline-prog-meta progress-num">${esc(parts.join(" · ") || "正在下载…")}</div></div>`;
 }
 let _CONTENT_DL_REFRESH_TIMER = null;
+let _LAST_LIVE_CONTENT_REFRESH_AT = 0;
+const _SCAN_DL_REFRESHED = new Set();
+const _SCAN_LIVE_COUNT = new Map();
+function scheduleLiveContentsRefresh(minGapMs = 1100) {
+  if (typeof CURRENT_TAB === "undefined" || CURRENT_TAB !== "monitors") return;
+  const now = Date.now();
+  const elapsed = now - _LAST_LIVE_CONTENT_REFRESH_AT;
+  if (elapsed >= minGapMs && !_CONTENT_DL_REFRESH_TIMER) {
+    _LAST_LIVE_CONTENT_REFRESH_AT = now;
+    refreshContents(false);
+    return;
+  }
+  if (_CONTENT_DL_REFRESH_TIMER) return;
+  const wait = Math.max(250, minGapMs - Math.max(0, elapsed));
+  _CONTENT_DL_REFRESH_TIMER = setTimeout(() => {
+    _CONTENT_DL_REFRESH_TIMER = null;
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
+      _LAST_LIVE_CONTENT_REFRESH_AT = Date.now();
+      refreshContents(false);
+    }
+  }, wait);
+}
+function effectiveContentDlStatus(recordId, dbStatus) {
+  const live = window.CreatorHubProgress?.getTask?.("download:content:" + recordId);
+  if (live) {
+    if (live.status === "running") return "downloading";
+    if (live.status === "queued" && (!dbStatus || dbStatus === "pending" || dbStatus === "skipped" || dbStatus === "failed")) return "pending";
+  }
+  return dbStatus || "pending";
+}
+function syncInlineDownloadPill(recId, taskStatus) {
+  const nextStatus = taskStatus === "running"
+    ? "downloading"
+    : taskStatus === "queued"
+      ? "pending"
+      : taskStatus === "completed"
+        ? "done"
+        : taskStatus === "failed"
+          ? "failed"
+          : "";
+  if (!nextStatus) return;
+  document.querySelectorAll(`[data-dl-pill="${recId}"]`).forEach(pill => {
+    pill.className = `pill ${nextStatus}`;
+    pill.textContent = contentStatusLabel(nextStatus);
+  });
+}
 window.addEventListener("creatorhub:progress:update", e => {
   const task = e?.detail?.task;
   if (!task) return;
-  if (task.category === "monitor_scan" && _WATCHED_MONITOR_SCANS.has(task.task_key)) {
-    if (["completed", "failed", "canceled", "skipped"].includes(task.status)) {
+  if (task.category === "monitor_scan") {
+    if (
+      task.status === "running"
+      && typeof CURRENT_TAB !== "undefined"
+      && CURRENT_TAB === "monitors"
+    ) {
+      const taskPf = String(task.platform || "");
+      const taskTid = String(task.extra?.target_id || String(task.task_key || "").split(":")[1] || "");
+      const matchesView = (!taskPf || taskPf === PLATFORM) && (!CONTENT_SRC || !taskTid || String(CONTENT_SRC) === taskTid);
+      if (matchesView) {
+        const stamp = `${task.task_key}:${task.started_at || ""}`;
+        const liveCount = Number(task.metrics?.saved || 0) + Number(task.metrics?.updated || 0);
+        const prevCount = _SCAN_LIVE_COUNT.get(stamp) || 0;
+        if (liveCount > prevCount) {
+          _SCAN_LIVE_COUNT.set(stamp, liveCount);
+          scheduleLiveContentsRefresh(1100);
+        } else if (task.phase === "downloading" && !_SCAN_DL_REFRESHED.has(stamp)) {
+          _SCAN_DL_REFRESHED.add(stamp);
+          scheduleLiveContentsRefresh(350);
+        }
+      }
+    }
+    if (_WATCHED_MONITOR_SCANS.has(task.task_key) && ["completed", "failed", "canceled", "skipped"].includes(task.status)) {
       _WATCHED_MONITOR_SCANS.delete(task.task_key);
       const r = task.extra?.result;
       const tid = Number(task.extra?.target_id || 0);
@@ -13434,14 +14153,12 @@ window.addEventListener("creatorhub:progress:update", e => {
   if (task.category === "monitor_download" && typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
     const recId = Number(task.extra?.record_id || String(task.task_key || "").split(":")[2] || 0);
     if (!recId) return;
+    syncInlineDownloadPill(recId, task.status);
     document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
       slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
     });
-    if (["completed", "failed"].includes(task.status)) {
-      clearTimeout(_CONTENT_DL_REFRESH_TIMER);
-      _CONTENT_DL_REFRESH_TIMER = setTimeout(() => {
-        if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") refreshContents(false);
-      }, 450);
+    if (["completed", "failed", "canceled"].includes(task.status)) {
+      scheduleLiveContentsRefresh(450);
     }
   }
 });
@@ -13635,6 +14352,7 @@ function noteCard(r) {
     : `<div class="ncard-cover ph" onclick="openPreview(${r.id})">${ic(r.media_type === "images" ? "i-image" : "i-film")}</div>`;
   const hasLocal = Boolean(String(r.local_path || "").trim());
   const canPickRepost = ["douyin", "bilibili", "instagram", "twitter", "facebook", "youtube"].includes(PLATFORM) && r.download_status === "done";
+  const effStatus = effectiveContentDlStatus(r.id, r.download_status);
   return `<div class="ncard">
     ${cover}
     <span class="ncard-type">${ic(typeIc)}${esc(typeLabel)}</span>
@@ -13647,9 +14365,9 @@ function noteCard(r) {
         <span>${fmtTime(r.create_time)}</span>
         <span class="like">${ic("i-heart")}${fmtNum(r.like_count)} · 💬${fmtNum(r.comment_count)}</span>
       </div>
-      <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, r.download_status)}</div>
+      <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, effStatus)}</div>
       <div class="ncard-actions">
-        <span class="pill ${r.download_status}" title="${esc(r.error || "")}">${contentStatusLabel(r.download_status)}${r.error ? " ⓘ" : ""}</span>
+        <span class="pill ${effStatus}" data-dl-pill="${r.id}" title="${esc(r.error || "")}">${contentStatusLabel(effStatus)}${r.error ? " ⓘ" : ""}</span>
         ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
         ${hasLocal ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="revealContentPath(${r.id},this)" title="打开文件夹" aria-label="打开文件夹">${ic("i-folder")}</button>` : ""}
         ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
@@ -13813,6 +14531,7 @@ async function refreshContents(resetPage = false) {
     const durBadge = durText ? `<span class="thumb-dur">${esc(durText)}</span>` : "";
     const specSub = [r.quality, durText].filter(Boolean).join(" · ");
     const hasLocal = Boolean(String(r.local_path || "").trim());
+    const effStatus = effectiveContentDlStatus(r.id, r.download_status);
     return `<tr>
       <td class="content-check-cell"><label class="content-selection" title="选择这条作品"><input type="checkbox" data-id="${r.id}" aria-label="选择这条作品" onchange="contentToggleOne(${r.id}, this.checked)" ${selContent.has(r.id) ? "checked" : ""}></label></td>
       <td class="content-cover-cell"><span class="content-cover-box" onclick="openPreview(${r.id})" title="点击站内预览">${r.cover_url ? `<img class="thumb" src="${esc(safeMediaUrl(r.cover_url))}" alt="封面" loading="lazy" referrerpolicy="no-referrer">` : `<span class="content-cover-empty">${ic(r.media_type === "images" ? "i-image" : "i-film")}</span>`}${durBadge}</span></td>
@@ -13824,8 +14543,8 @@ async function refreshContents(resetPage = false) {
       <td class="content-record-time"><span class="content-origin-label">抓取入库</span>${contentCapturedTime(r.captured_at)}<div class="content-published-time">发布 · ${fmtTime(r.create_time)}</div></td>
       <td class="content-metrics num"><span class="metric like">${ic("i-heart")}${fmtNum(r.like_count)}</span><span class="metric">${ic("i-msg")}${fmtNum(r.comment_count)}</span></td>
       <td class="content-status-cell">
-        <div class="content-status-row"><span class="pill ${r.download_status}">${contentStatusLabel(r.download_status)}</span>${r.error ? `<span class="warn-ic" data-tip="${esc(r.error)}" title="${esc(r.error)}">${ic("i-info")}</span>` : ""}</div>
-        <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, r.download_status)}</div>
+        <div class="content-status-row"><span class="pill ${effStatus}" data-dl-pill="${r.id}">${contentStatusLabel(effStatus)}</span>${r.error ? `<span class="warn-ic" data-tip="${esc(r.error)}" title="${esc(r.error)}">${ic("i-info")}</span>` : ""}</div>
+        <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, effStatus)}</div>
         ${contentPathCell(r)}
       </td>
       <td class="content-action-cell acttd">
@@ -14303,6 +15022,16 @@ function onTrClearKeyToggle(kind) {
   }
 }
 
+const TR_VISION_LIKELY_RE = /(?:gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-(?:sonnet|opus|haiku)-4|gemini|qwen.*vl|qvq|omni|vl\b|vision|pixtral|glm-4v|kimi|doubao.*(?:vision|pro|1\.5))/i;
+
+function isTrVisionModelLikely(modelId, ch = null) {
+  const mid = String(modelId || "").trim();
+  if (!mid) return false;
+  const hit = Array.isArray(ch?.llm_models) ? ch.llm_models.find(m => m.id === mid) : null;
+  if (hit && typeof hit.vision_likely === "boolean") return hit.vision_likely;
+  return TR_VISION_LIKELY_RE.test(mid);
+}
+
 function syncTrStatusBanner() {
   const strip = $("tr-status-strip");
   const title = $("tr-status-title");
@@ -14360,24 +15089,42 @@ function syncTrStatusBanner() {
   const llmOn = $("tr-llm-enabled") ? Boolean($("tr-llm-enabled").checked) : true;
   let llmReady = !llmOn;
   let llmLabel = "AI 拆解已关闭";
+  let effectiveLlmModel = "";
+  let effectiveLlmCh = null;
   if (llmOn) {
     if (($("tr-llm-source")?.value || "channel") === "custom") {
       const lb = ($("tr-llm-base")?.value || "").trim();
       const lm = ($("tr-llm-model")?.value || "").trim();
+      effectiveLlmModel = lm;
       llmReady = Boolean(lb && lm);
       llmLabel = llmReady ? `独立解析 · ${lm}` : "独立解析接口未填完";
     } else {
       const lch = getSelectedTrLlmChannel();
+      effectiveLlmCh = lch;
       const pickerVal = $("tr-llm-model-select")?.value || "";
       const chosenModel = pickerVal === "__custom__"
         ? ($("tr-llm-model-override")?.value || "").trim()
         : (pickerVal || lch?.recommended_llm_model || lch?.model || "").trim();
+      effectiveLlmModel = chosenModel;
       llmReady = Boolean(lch?.base_url && chosenModel);
       llmLabel = llmReady ? `AI 拆解 · ${lch.display_name} (${chosenModel})` : "请先在共享渠道配好对话模型";
     }
   }
 
-  if (asrReady && llmReady) {
+  const isNoAsrMode = (TR_ACTIVE_SCENE === "no_asr" || $("tr-asr-mode")?.value === "subtitle_only") && !autoCand;
+  const visionOverride = ($("tr-vision-model")?.value || "").trim();
+  const effectiveVisionModel = visionOverride || effectiveLlmModel;
+  const visionLikely = effectiveVisionModel
+    ? isTrVisionModelLikely(effectiveVisionModel, visionOverride ? null : effectiveLlmCh)
+    : false;
+
+  if (asrReady && llmReady && isNoAsrMode && (!llmOn || (effectiveVisionModel && !visionLikely))) {
+    strip.dataset.state = "warn";
+    title.textContent = !llmOn
+      ? "未配语音转写且已关闭 AI 拆解 · 仅支持自带软字幕视频"
+      : `未配语音转写 · 当前模型（${effectiveVisionModel}）不支持画面识图，无字幕视频将提取失败`;
+    desc.textContent = "如需提取抖音/快手口播完整文案，请在第一步点选「硅基流动 SenseVoice / 本地离线 / Groq」填写语音 API；或更换支持视觉识图的多模态模型。";
+  } else if (asrReady && llmReady) {
     strip.dataset.state = "ready";
     title.textContent = `已就绪 · ${asrLabel} ＋ ${llmLabel}`;
     desc.textContent = "保存设置后，即可在「汇总预览库 / 链接下载 / 作品监控 / 关键词采集」中一键提文案与爆款拆解。";
@@ -14386,7 +15133,7 @@ function syncTrStatusBanner() {
     title.textContent = `待完成最后一步 · ${asrLabel} / ${llmLabel}`;
     desc.textContent = !llmReady
       ? "请先点击右上角「管理共享模型渠道」配置一个对话大模型，或在第二步点选可用模型。"
-      : "补全上方提示的密钥，或直接点击第一张卡片「✨ 仅用现有 AI 渠道（免语音 Key）」立即可用。";
+      : "请补全上方提示的语音 API 密钥或接口地址，再点击底部「一键检测当前配置」与「保存设置」。";
   }
 }
 
@@ -18303,6 +19050,8 @@ let TASK_QUEUE_LOADING = false;
 let TASK_QUEUE_REFRESH_PENDING = false;
 let TASK_QUEUE_BADGE_LOADING = false;
 const TASK_QUEUE_SELECTED = new Set();
+const TASK_QUEUE_SELECTED_META = new Map();
+let TASK_QUEUE_PAGE_ITEMS = new Map();
 
 const TASK_QUEUE_RAW_STATUS = {
   draft: "草稿待审", pending: "等待执行", running: "采集中", publishing: "发布中",
@@ -18368,6 +19117,9 @@ function queueProgressTaskKey(item) {
 
 function renderTaskQueueProgressHtml(item, liveTask = null) {
   const prog = window.CreatorHubProgress;
+  if (item.stuck && !liveTask) {
+    return `<div class="queue-progress-cell"><div class="queue-progress-meta is-stuck">已中断 / 无后台任务</div></div>`;
+  }
   const p = liveTask
     ? {
         percent: liveTask.percent,
@@ -18444,18 +19196,36 @@ function taskQueueRow(item) {
   const stopKey = `${item.queue_type}:${Number(item.id)}`;
   const progKey = queueProgressTaskKey(item);
   const liveTask = progKey ? window.CreatorHubProgress?.getTask?.(progKey) : null;
-  const selectable = ["collections", "publishes", "comments", "actions"].includes(item.queue_type)
-    && !["done", "canceled", "skipped", "uncertain"].includes(item.status);
+  const canStop = item.can_stop !== undefined
+    ? Boolean(item.can_stop)
+    : (!["done", "canceled", "skipped", "uncertain"].includes(item.status));
+  const canDelete = item.can_delete !== undefined
+    ? Boolean(item.can_delete)
+    : !["publishing", "doing", "uncertain"].includes(item.status);
+  const selectable = canStop || canDelete;
+  const stuckBadge = item.stuck ? `<span class="queue-stuck-tag">已卡死</span>` : "";
+  const actionsHtml = [
+    item.status === "uncertain"
+      ? `<button type="button" class="ghost sm" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对结果</button>`
+      : "",
+    canStop
+      ? `<button type="button" class="ghost sm" onclick="stopSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})">停止</button>`
+      : "",
+    canDelete
+      ? `<button type="button" class="ghost sm danger" onclick="deleteSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})" title="删除任务" aria-label="删除任务">删除</button>`
+      : "",
+    `<button type="button" class="ghost sm" onclick="openTaskQueueSource(${jsArg(item.source_tab)})">${esc(taskQueueSourceLabel(item.source_tab))}</button>`,
+  ].filter(Boolean).join("");
   return `<tr data-queue-key="${esc(stopKey)}"${progKey ? ` data-progress-key="${esc(progKey)}"` : ""}>
     <td class="task-check-cell"><input type="checkbox" class="queue-select" data-queue-type="${esc(item.queue_type)}" data-task-id="${Number(item.id)}" aria-label="选择任务 ${Number(item.id)}" onchange="toggleTaskQueueItem(this)"${selectable ? "" : " disabled"}${TASK_QUEUE_SELECTED.has(stopKey) ? " checked" : ""}></td>
     <td><span class="pill q bare">${esc(item.queue_label)}</span><small class="mut" style="display:block;margin-top:5px">${esc(PF_NAME[item.platform] || item.platform || "—")}</small></td>
     <td><div class="queue-copy"><b title="${esc(item.title)}">${esc(item.title)}</b>${item.detail ? `<small title="${esc(item.detail)}">${esc(item.detail)}</small>` : ""}</div></td>
     <td><div class="queue-account"><b>${esc(account)}</b>${item.account_id ? `<small>ID ${Number(item.account_id)}</small>` : ""}</div></td>
     <td><div class="queue-time">${scheduled || "尽快执行"}${created}</div></td>
-    <td><span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span><small class="mut" style="display:block;margin-top:5px">${esc(rawStatus)}</small></td>
+    <td><span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span><small class="mut" style="display:block;margin-top:5px">${esc(rawStatus)}</small>${stuckBadge}</td>
     <td class="queue-col-progress" data-queue-prog-cell="${esc(progKey || stopKey)}">${renderTaskQueueProgressHtml(item, liveTask)}</td>
     <td><div class="queue-reason${reasonClass}">${esc(reason)}${signal}${nextAllowed}</div></td>
-    <td class="acttd">${item.status === "uncertain" ? `<button type="button" class="ghost sm" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对结果</button>` : ""}<button type="button" class="ghost sm" onclick="openTaskQueueSource(${jsArg(item.source_tab)})">${esc(taskQueueSourceLabel(item.source_tab))}</button></td>
+    <td class="acttd"><div class="queue-row-actions">${actionsHtml}</div></td>
   </tr>`;
 }
 
@@ -18481,39 +19251,340 @@ setInterval(() => {
   });
 }, 1000);
 
+function _taskQueueSelectedEntries() {
+  return [...TASK_QUEUE_SELECTED].map(key => {
+    const meta = TASK_QUEUE_SELECTED_META.get(key) || TASK_QUEUE_PAGE_ITEMS.get(key);
+    if (meta) return { key, ...meta };
+    const split = key.lastIndexOf(":");
+    return {
+      key,
+      queue_type: key.slice(0, split),
+      id: Number(key.slice(split + 1)),
+      can_stop: true,
+      can_delete: true,
+    };
+  });
+}
+
 function updateTaskQueueSelection() {
-  const button = $("queue-batch-stop");
-  if (button) {
-    button.disabled = TASK_QUEUE_SELECTED.size === 0;
-    button.lastChild.textContent = TASK_QUEUE_SELECTED.size ? `停止所选（${TASK_QUEUE_SELECTED.size}）` : "停止所选";
+  const entries = _taskQueueSelectedEntries();
+  const stoppableCnt = entries.filter(it => it.can_stop !== false).length;
+  const deletableCnt = entries.filter(it => it.can_delete !== false).length;
+  const stopBtn = $("queue-batch-stop");
+  if (stopBtn) {
+    stopBtn.disabled = stoppableCnt === 0;
+    stopBtn.lastChild.textContent = stoppableCnt ? `停止所选（${stoppableCnt}）` : "停止所选";
+  }
+  const delBtn = $("queue-batch-delete");
+  if (delBtn) {
+    delBtn.disabled = deletableCnt === 0;
+    delBtn.lastChild.textContent = deletableCnt ? `删除所选（${deletableCnt}）` : "删除所选";
+  }
+  const selectAll = $("queue-select-all");
+  if (selectAll) {
+    const inputs = [...document.querySelectorAll("#queue-table .queue-select:not(:disabled)")];
+    const checkedCnt = inputs.filter(el => el.checked).length;
+    selectAll.disabled = inputs.length === 0;
+    selectAll.checked = inputs.length > 0 && checkedCnt === inputs.length;
+    selectAll.indeterminate = checkedCnt > 0 && checkedCnt < inputs.length;
   }
 }
 function toggleTaskQueueItem(input) {
   const key = `${input.dataset.queueType}:${Number(input.dataset.taskId)}`;
-  if (input.checked) TASK_QUEUE_SELECTED.add(key); else TASK_QUEUE_SELECTED.delete(key);
+  if (input.checked) {
+    TASK_QUEUE_SELECTED.add(key);
+    const meta = TASK_QUEUE_PAGE_ITEMS.get(key);
+    if (meta) TASK_QUEUE_SELECTED_META.set(key, meta);
+  } else {
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+  }
   updateTaskQueueSelection();
 }
 function toggleTaskQueuePage(checked) {
   document.querySelectorAll("#queue-table .queue-select:not(:disabled)").forEach(input => {
-    input.checked = checked; toggleTaskQueueItem(input);
+    input.checked = checked;
+    const key = `${input.dataset.queueType}:${Number(input.dataset.taskId)}`;
+    if (checked) {
+      TASK_QUEUE_SELECTED.add(key);
+      const meta = TASK_QUEUE_PAGE_ITEMS.get(key);
+      if (meta) TASK_QUEUE_SELECTED_META.set(key, meta);
+    } else {
+      TASK_QUEUE_SELECTED.delete(key);
+      TASK_QUEUE_SELECTED_META.delete(key);
+    }
   });
+  updateTaskQueueSelection();
+}
+async function stopSingleTaskQueueItem(queueType, id) {
+  const key = `${queueType}:${Number(id)}`;
+  const item = TASK_QUEUE_PAGE_ITEMS.get(key);
+  const isDl = queueType === "monitor_downloads" || queueType === "collection_downloads";
+  const msg = isDl
+    ? "将立即停止该下载任务并移出任务队列（保留作品元数据记录，不会删除已下载文件，可稍后重新下载）。"
+    : "将安全停止该任务。正在执行中的发布、评论或账号写操作不会被强制中断；若检测到已中断则转为结果待确认。";
+  if (!await uiConfirm({ title: "停止任务", message: msg, okText: "确认停止", danger: true })) return;
+  try {
+    const result = await api("/api/task-queue/batch-stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ queue_type: queueType, id: Number(id) }] }),
+    });
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+    if (result.stopped_count) {
+      toast(isDl ? "已停止下载并移出队列" : "任务已停止", "ok");
+    } else {
+      const reason = result.skipped?.[0]?.reason || "当前状态不支持停止";
+      toast(reason, "info");
+    }
+    updateTaskQueueSelection();
+    await refreshTaskQueue();
+    refreshTaskQueueBadge();
+  } catch (e) { toast("停止任务失败：" + e.message, "err"); }
+}
+async function deleteSingleTaskQueueItem(queueType, id) {
+  const key = `${queueType}:${Number(id)}`;
+  const item = TASK_QUEUE_PAGE_ITEMS.get(key);
+  const isDl = queueType === "monitor_downloads" || queueType === "collection_downloads";
+  const msg = isDl
+    ? `确认删除「${(item?.title || `任务 #${id}`).slice(0, 48)}」的下载任务与记录吗？正在进行的下载会先取消，不会删除本地磁盘文件。`
+    : queueType === "collections"
+      ? `确认删除该关键词采集任务（含其采集的作品与评论记录）吗？`
+      : "确认从任务队列删除该任务记录吗？已完成的发布/评论记录将自动归档以保留风控限额计数。";
+  if (!await uiConfirm({ title: "删除任务", message: msg, okText: "确认删除", danger: true })) return;
+  try {
+    const result = await api("/api/task-queue/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [{ queue_type: queueType, id: Number(id) }],
+        delete_download_records: true,
+      }),
+    });
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+    if (result.deleted_count) {
+      toast("任务已删除", "ok");
+    } else {
+      const reason = result.skipped?.[0]?.reason || "该任务受保护，无法删除";
+      toast(reason, "info");
+    }
+    updateTaskQueueSelection();
+    await refreshTaskQueue();
+    refreshTaskQueueBadge();
+  } catch (e) { toast("删除任务失败：" + e.message, "err"); }
 }
 async function batchStopSelectedTasks() {
-  if (!TASK_QUEUE_SELECTED.size) return;
-  if (!await uiConfirm({ title: "批量停止任务", message: `将安全停止 ${TASK_QUEUE_SELECTED.size} 个所选任务。执行中的发布、评论和私信不会被强制中断。`, okText: "停止所选", danger: true })) return;
-  const items = [...TASK_QUEUE_SELECTED].map(value => {
-    const split = value.lastIndexOf(":");
-    return { queue_type: value.slice(0, split), id: Number(value.slice(split + 1)) };
-  });
+  const stoppable = _taskQueueSelectedEntries().filter(it => it.can_stop !== false);
+  if (!stoppable.length) return;
+  const dlCnt = stoppable.filter(it => it.queue_type === "monitor_downloads" || it.queue_type === "collection_downloads").length;
+  const msg = `将安全停止 ${stoppable.length} 个所选任务。`
+    + (dlCnt ? `其中 ${dlCnt} 个下载任务将取消下载并移出队列（保留作品元数据）。` : "")
+    + "执行中的发布、评论和私信不会被强制中断。";
+  if (!await uiConfirm({ title: "批量停止任务", message: msg, okText: "停止所选", danger: true })) return;
+  const items = stoppable.map(it => ({ queue_type: it.queue_type, id: Number(it.id) }));
   try {
     const result = await api("/api/task-queue/batch-stop", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }),
     });
-    (result.stopped || []).forEach(item => TASK_QUEUE_SELECTED.delete(`${item.queue_type}:${item.id}`));
-    toast(`已停止 ${result.stopped_count || 0} 个任务${result.skipped_count ? `，跳过 ${result.skipped_count} 个执行中任务` : ""}`, result.skipped_count ? "info" : "ok");
+    (result.stopped || []).forEach(item => {
+      const k = `${item.queue_type}:${item.id}`;
+      TASK_QUEUE_SELECTED.delete(k);
+      TASK_QUEUE_SELECTED_META.delete(k);
+    });
+    toast(`已停止 ${result.stopped_count || 0} 个任务${result.skipped_count ? `，跳过 ${result.skipped_count} 个受保护任务` : ""}`, result.skipped_count ? "info" : "ok");
     updateTaskQueueSelection();
     await refreshTaskQueue();
+    refreshTaskQueueBadge();
   } catch (e) { toast("批量停止失败：" + e.message, "err"); }
+}
+async function batchDeleteSelectedTasks() {
+  const deletable = _taskQueueSelectedEntries().filter(it => it.can_delete !== false);
+  if (!deletable.length) return;
+  const dlCnt = deletable.filter(it => it.queue_type === "monitor_downloads" || it.queue_type === "collection_downloads").length;
+  const items = deletable.map(it => ({ queue_type: it.queue_type, id: Number(it.id) }));
+  let apiResult = null;
+  if (dlCnt > 0) {
+    const choice = await new Promise(resolve => {
+      _uiResolve = resolve; _uiCancelVal = null;
+      _uiGetVal = () => ({ delete_download_records: Boolean($("queue-batch-del-dl-rows")?.checked) });
+      $("ui-body").innerHTML = `
+        <div class="stack" style="gap:10px">
+          <div class="cleanup-scope-banner">
+            <span>即将处理已选的 <b>${fmtNum(deletable.length)} 条</b>任务</span>
+            <span>含 ${fmtNum(dlCnt)} 条下载任务</span>
+          </div>
+          <label class="cleanup-check-row" for="queue-batch-del-dl-rows">
+            <input type="checkbox" id="queue-batch-del-dl-rows" checked>
+            <span class="cleanup-check-copy">
+              <b>同时删除未下载的监控/采集作品记录</b>
+              <small>勾选：直接从数据库移除这些作品记录（不删除本地磁盘文件）；取消勾选：仅停止下载并移出任务队列，保留作品元数据，避免监控下次重复抓取。</small>
+            </span>
+          </label>
+          <div class="cleanup-guard-note">${ic("i-info")}<span>执行中的发布/评论/账号动作与待核对任务将自动跳过保护；已完成发布与评论会自动归档保限额。</span></div>
+        </div>`;
+      _uiOpen(`批量删除 ${deletable.length} 条任务`, "正在进行的下载会先取消，再执行清理。", {
+        okText: "确认删除", danger: true, icon: "i-trash", busyText: "删除中",
+        noticeText: "",
+        submit: async val => {
+          apiResult = await api("/api/task-queue/batch-delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items, delete_download_records: val.delete_download_records }),
+          });
+          return true;
+        },
+      });
+    });
+    if (!choice || !apiResult) return;
+  } else {
+    if (!await uiConfirm({
+      title: `批量删除 ${deletable.length} 条任务`,
+      message: `确认清理所选的 ${deletable.length} 条任务吗？执行中写操作与待核对任务将自动跳过；已完成发布/评论记录会自动归档以保留风控计数。`,
+      okText: "确认删除", danger: true,
+    })) return;
+    try {
+      apiResult = await api("/api/task-queue/batch-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, delete_download_records: true }),
+      });
+    } catch (e) { toast("批量删除失败：" + e.message, "err"); return; }
+  }
+  (apiResult.deleted || []).forEach(item => {
+    const k = `${item.queue_type}:${item.id}`;
+    TASK_QUEUE_SELECTED.delete(k);
+    TASK_QUEUE_SELECTED_META.delete(k);
+  });
+  const okCnt = Number(apiResult.deleted_count || 0);
+  const skCnt = Number(apiResult.skipped_count || 0);
+  toast(
+    `已清理 ${fmtNum(okCnt)} 条任务${skCnt ? `，跳过 ${fmtNum(skCnt)} 条受保护任务` : ""}`,
+    skCnt && !okCnt ? "info" : "ok",
+    5000,
+  );
+  updateTaskQueueSelection();
+  await refreshTaskQueue();
+  refreshTaskQueueBadge();
+}
+async function openTaskQueueClearModal() {
+  const pf = taskQueuePlatform();
+  const qType = $("queue-type")?.value || "";
+  const pfLabel = pf === "all" ? "全部平台" : (PF_NAME[pf] || pf);
+  const qtLabels = {
+    "": "全部队列", collections: "关键词采集", publishes: "内容发布", comments: "自动评论",
+    actions: "账号动作", monitor_downloads: "监控下载", collection_downloads: "采集下载",
+  };
+  let stats = null;
+  try {
+    const params = new URLSearchParams({ platform: pf, queue_type: qType });
+    stats = await api("/api/task-queue/clear-stats?" + params.toString());
+  } catch (e) {
+    toast("读取队列统计失败：" + e.message, "err");
+    return;
+  }
+  if (!stats || !Number(stats.all || 0)) {
+    toast(`${pfLabel}（${qtLabels[qType] || "全部队列"}）当前没有可清理的任务`, "info");
+    return;
+  }
+  const scopes = [
+    {
+      value: "stuck",
+      title: "卡死 / 已中断任务（推荐）",
+      count: Number(stats.stuck || 0),
+      desc: "清理已无后台协程在跑的卡死下载、异常中断采集或失联任务，不影响正常执行中的任务。",
+    },
+    {
+      value: "active_downloads",
+      title: "全部排队 / 下载中任务",
+      count: Number(stats.active_downloads || 0),
+      desc: "一键停止并清空全部监控下载与采集下载排队/下载中任务。",
+      warn: Number(stats.active_downloads || 0) > Number(stats.stuck || 0),
+    },
+    {
+      value: "failed_canceled",
+      title: "失败与已取消任务",
+      count: Number(stats.failed_canceled || 0),
+      desc: "清理执行失败与已取消记录（保留含已采集作品/评论的采集任务成果）。",
+    },
+    {
+      value: "all",
+      title: "全部可清理任务（卡死 + 排队 + 下载 + 失败）",
+      count: Number(stats.all || 0),
+      desc: "一次性清空当前筛选范围内的所有可清理任务，自动跳过执行中写操作与待核对任务。",
+      warn: true,
+    },
+  ];
+  const defaultScope = (scopes.find(s => s.count > 0) || scopes[0]).value;
+  const hasAnyDownloads = Number(stats.download_counts?.all || 0) > 0;
+  let apiResult = null;
+  const confirmed = await new Promise(resolve => {
+    _uiResolve = resolve; _uiCancelVal = null;
+    _uiGetVal = () => {
+      const checked = $("ui-body").querySelector('input[name="queue-clear-scope"]:checked');
+      return {
+        scope: checked ? checked.value : defaultScope,
+        delete_download_records: Boolean($("queue-clear-delete-dl")?.checked),
+      };
+    };
+    $("ui-body").innerHTML = `
+      <div class="stack" style="gap:10px">
+        <div class="cleanup-scope-banner">
+          <span>清理范围：<b>${esc(pfLabel)} · ${esc(qtLabels[qType] || "全部队列")}</b></span>
+          <span>可清理共 <b>${fmtNum(stats.all)}</b> 条</span>
+        </div>
+        <div class="cleanup-scope-list" role="radiogroup" aria-label="选择任务队列清理范围">
+          ${scopes.map(s => `
+            <label class="cleanup-scope-opt${s.count === 0 ? " is-disabled" : ""}">
+              <input type="radio" name="queue-clear-scope" value="${esc(s.value)}"${s.value === defaultScope ? " checked" : ""}${s.count === 0 ? " disabled" : ""}>
+              <span class="cleanup-scope-copy">
+                <span class="cleanup-scope-head"><b>${esc(s.title)}</b><span class="cleanup-scope-count">${fmtNum(s.count)} 条</span></span>
+                <small${s.warn ? ' class="is-warn"' : ""}>${esc(s.desc)}</small>
+              </span>
+            </label>`).join("")}
+        </div>
+        ${hasAnyDownloads ? `<label class="cleanup-check-row" for="queue-clear-delete-dl">
+          <input type="checkbox" id="queue-clear-delete-dl">
+          <span class="cleanup-check-copy">
+            <b>同时彻底删除未下载的监控/采集作品记录</b>
+            <small>不勾选（推荐）：取消下载并移出任务队列，保留作品元数据以防下次监控重复抓取；勾选：直接删除这些未下载数据库记录（不会删除磁盘已有文件）。</small>
+          </span>
+        </label>` : ""}
+        ${stats.protected > 0 ? `<div class="cleanup-guard-note">${ic("i-info")}<span>已自动保护 <b>${fmtNum(stats.protected)} 条</b>执行中写操作或结果待核对任务，本次清理不会触碰。</span></div>` : ""}
+      </div>`;
+    _uiOpen("一键清理「任务队列」", "批量清理卡死、积压或失败的队列任务，列表与侧边栏角标将同步更新。", {
+      okText: "确认清理", danger: true, icon: "i-trash", busyText: "清理中",
+      noticeText: "",
+      submit: async val => {
+        apiResult = await api("/api/task-queue/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform: pf,
+            queue_type: qType,
+            scope: val.scope,
+            delete_download_records: val.delete_download_records,
+          }),
+        });
+        return true;
+      },
+    });
+  });
+  if (!confirmed || !apiResult) return;
+  TASK_QUEUE_SELECTED.clear();
+  TASK_QUEUE_SELECTED_META.clear();
+  const cleared = Number(apiResult.cleared || 0);
+  const prot = Number(apiResult.skipped_protected || 0);
+  const unc = Number(apiResult.resolved_uncertain || 0);
+  toast(
+    `已清理 ${fmtNum(cleared)} 条任务${unc ? `（其中 ${fmtNum(unc)} 条中断写操作已转为待核对）` : ""}${prot ? `，已保护 ${fmtNum(prot)} 条受保护任务` : ""}`,
+    "ok",
+    5500,
+  );
+  updateTaskQueueSelection();
+  await refreshTaskQueue(true);
+  refreshTaskQueueBadge();
 }
 
 async function resolveTaskResult(queueType, id) {
@@ -18565,6 +19636,11 @@ function renderTaskQueueSummary(summary = {}) {
   });
   const badge = $("tb-queue");
   if (badge) badge.textContent = fmtNum(Number(summary.active || 0));
+  const clearBtn = $("queue-clear-btn");
+  if (clearBtn) {
+    const stuckCnt = Number(summary.stuck || 0);
+    clearBtn.lastChild.textContent = stuckCnt > 0 ? `清理卡死（${fmtNum(stuckCnt)}）` : "一键清理";
+  }
   const selected = $("queue-state")?.value || "active";
   document.querySelectorAll("[data-queue-state]").forEach(button =>
     button.classList.toggle("active", button.dataset.queueState === selected));
@@ -18572,7 +19648,11 @@ function renderTaskQueueSummary(summary = {}) {
 
 async function refreshTaskQueue(resetPage = false) {
   const body = $("queue-table");
-  if (resetPage) TASK_QUEUE_PAGE = 1;
+  if (resetPage) {
+    TASK_QUEUE_PAGE = 1;
+    TASK_QUEUE_SELECTED.clear();
+    TASK_QUEUE_SELECTED_META.clear();
+  }
   if (!body) return;
   if (TASK_QUEUE_LOADING) { VIEW_REQUESTS.delete("task-queue"); TASK_QUEUE_REFRESH_PENDING = true; return; }
   const isCurrent = beginViewRequest("task-queue");
@@ -18589,6 +19669,12 @@ async function refreshTaskQueue(resetPage = false) {
   try {
     const data = await api("/api/task-queue?" + params.toString());
     if (!isCurrent()) return;
+    TASK_QUEUE_PAGE_ITEMS = new Map();
+    for (const it of (data.items || [])) {
+      const k = `${it.queue_type}:${Number(it.id)}`;
+      TASK_QUEUE_PAGE_ITEMS.set(k, it);
+      if (TASK_QUEUE_SELECTED.has(k)) TASK_QUEUE_SELECTED_META.set(k, it);
+    }
     const html = data.items?.length
       ? data.items.map(taskQueueRow).join("")
       : empty(9, "当前筛选范围内没有任务", "i-inbox", GLOBAL_MODE ? "切换状态或平台范围后再查看" : "切换任务状态或队列类型后再查看");

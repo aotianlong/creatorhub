@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 
 from app import runtime as app_runtime
 from app.browser.douyin_auth import douyin_login_prompt_visible
+from app.browser.login_common import _goto_login_page
 from app.db import get_session
 from app.models import DouyinAccount
 from app.platforms.rednote import has_web_session as rednote_has_web_session
@@ -304,8 +305,11 @@ async def open_account_browser(
                         if check_page is not None:
                             foreground_page = check_page
                 elif tgt:
-                    await old_page.goto(
-                        home, wait_until="domcontentloaded", timeout=30000)
+                    reused_nav = await _goto_login_page(
+                        old_page, home, identity=identity
+                    )
+                    if reused_nav == "closed":
+                        raise RuntimeError("浏览器窗口已关闭")
                 await foreground_page.bring_to_front()
                 reused_login_state = "unconfirmed"
                 if platform == "douyin" and not environment_check:
@@ -394,9 +398,10 @@ async def open_account_browser(
         await startup_guard.__aenter__()
         startup_entered = True
         ctx = await app_runtime.browser.open_headed(identity)
-        if cookies:
+        if cookies and app_runtime.browser.effective_browser_backend(identity) != "bitbrowser":
             try:
-                # 仅补齐磁盘中缺失的登录 Cookie，绝不用旧数据库快照覆盖浏览器已轮换的新 Cookie
+                # 仅补齐磁盘中缺失的登录 Cookie，绝不用旧数据库快照覆盖浏览器已轮换的新 Cookie；
+                # 比特浏览器由外部指纹浏览器托管登录态，不从 DB 回写。
                 await app_runtime.browser._bridge_identity_cookies(
                     ctx, identity, assume_empty=False, overwrite=False
                 )
@@ -409,7 +414,7 @@ async def open_account_browser(
             check_page = await check_opener(
                 identity, context=ctx, force=True, bring_to_front=True)
             if check_page is None:
-                raise RuntimeError("环境检测仅适用于 Fingerprint Chromium")
+                raise RuntimeError("环境检测仅适用于 Fingerprint Chromium 或比特浏览器环境")
             page = check_page
             check_opened = True
         else:
@@ -439,7 +444,11 @@ async def open_account_browser(
             xhs_evidence: dict = {}
             if platform == "xhs" and open_scope == "read":
                 page.on("response", _xhs_open_auth_response_handler(xhs_evidence))
-            await page.goto(home, wait_until="domcontentloaded", timeout=60000)
+            nav_state = await _goto_login_page(
+                page, home, identity=identity
+            )
+            if nav_state == "closed":
+                raise HTTPException(400, "浏览器窗口已关闭")
             try:
                 # Give the async response callback a short opportunity to parse
                 # user/me.  This is stronger than inspecting the first rendered
@@ -480,7 +489,12 @@ async def open_account_browser(
         await guard.__aexit__(type(e), e, e.__traceback__)
         if not isinstance(e, Exception):
             raise
-        raise HTTPException(500, f"打开浏览器失败: {e!r}")
+        if isinstance(e, HTTPException):
+            raise
+        log.exception("打开账号浏览器失败(account=%s, platform=%s)", account_id, platform)
+        from app.browser.manager import format_browser_launch_error
+        friendly = format_browser_launch_error(e)
+        raise HTTPException(500, friendly or f"打开浏览器失败: {e!r}")
     try:
         await startup_guard.__aexit__(None, None, None)
     except BaseException as e:

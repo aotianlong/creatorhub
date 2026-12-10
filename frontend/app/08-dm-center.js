@@ -533,28 +533,92 @@ async function setBrowserBackend(id) {
     return;
   }
   const isXhs = account.platform === "xhs";
-  const options = browserChoiceOptions(catalog, { localOnly: false });
-  const currentChoice = account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
-    ? `fingerprint_chromium::${account.browser_runtime_id}`
-    : (account.browser_backend || (isXhs ? "local" : "default"));
-  const selected = await uiSelect({
-    title: "账号浏览器环境",
-    hint: isXhs
-      ? `${account.nickname} · 单号推荐系统 Chrome/CDP；同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
-      : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
-    options,
-    value: currentChoice,
+  const options = browserChoiceOptions(catalog, { localOnly: false, includeBitbrowser: true });
+  const currentChoice = account.browser_backend === "bitbrowser"
+    ? "bitbrowser"
+    : account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
+      ? `fingerprint_chromium::${account.browser_runtime_id}`
+      : (account.browser_backend || "default");
+
+  const payload = await new Promise(resolve => {
+    _uiResolve = resolve; _uiCancelVal = null;
+    $("ui-body").innerHTML = `
+      <div class="prelogin-section">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>浏览器内核 / 外部环境</span></span>
+        </div>
+        <select id="acc-be-select" style="width:100%" aria-label="浏览器内核">
+          ${options.map(o => `<option value="${esc(o.value)}"${o.value === currentChoice ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="prelogin-section" id="acc-be-bit-box" hidden style="margin-bottom:0">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>绑定比特浏览器窗口</span></span>
+          <span class="mut" style="font-size:11px">小红书读写将自动走比特浏览器通道</span>
+        </div>
+        <div id="acc-be-bit-mount"></div>
+      </div>`;
+    const sel = $("acc-be-select");
+    const bitBox = $("acc-be-bit-box");
+    enhanceSelect(sel);
+
+    const bitPicker = mountBitbrowserPickerControl($("acc-be-bit-mount"), {
+      platform: account.platform,
+      excludeAccountId: account.id,
+      initialProfileId: account.external_profile_id || "",
+      initialProfileName: account.external_profile_name || "",
+      onSummary: text => {
+        if (!_uiBusy && $("ui-feedback") && browserChoiceParts(sel.value).backend === "bitbrowser") {
+          uiEditorNotice(text, false);
+        }
+      },
+    });
+
+    const syncBitBox = () => {
+      const isBit = browserChoiceParts(sel.value).backend === "bitbrowser";
+      bitBox.hidden = !isBit;
+      if (isBit) {
+        bitPicker.ensureLoaded();
+        bitPicker.emitSummary();
+      } else if (!$("ui-feedback")?.hidden && !_uiBusy && $("ui-feedback")) {
+        uiEditorNotice("", false);
+      }
+    };
+    sel.addEventListener("change", syncBitBox);
+
+    _uiGetVal = () => {
+      const choice = browserChoiceParts(sel.value);
+      const picked = choice.backend === "bitbrowser" ? bitPicker.getValue() : { profileId: "", profileName: "" };
+      return {
+        browser_backend: choice.backend,
+        browser_runtime_id: choice.runtimeId,
+        external_profile_id: picked.profileId,
+        external_profile_name: picked.profileName,
+      };
+    };
+    _uiOpen(
+      "账号浏览器环境",
+      isXhs
+        ? `${account.nickname} · 单号推荐系统 Chrome/CDP；多号推荐 Fingerprint Chromium 或绑定比特浏览器独立窗口。`
+        : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
+      {
+        okText: "保存切换",
+        wide: true,
+        submit: async val => {
+          if (val.browser_backend === "bitbrowser" && !val.external_profile_id) {
+            throw new Error("请先选择或填写一个比特浏览器窗口 ID");
+          }
+        },
+      },
+    );
+    syncBitBox();
   });
-  if (selected === null) return;
+  if (!payload) return;
   try {
-    const choice = browserChoiceParts(selected);
     const result = await api(`/api/accounts/${id}/browser-backend`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        browser_backend: choice.backend,
-        browser_runtime_id: choice.runtimeId,
-      }),
+      body: JSON.stringify(payload),
     });
     toast("浏览器环境已切换：" + loginEnvironmentText(result.environment), "ok");
     refreshAccounts();
@@ -564,7 +628,177 @@ async function setBrowserBackend(id) {
   }
 }
 
+let BITBROWSER_PROFILES = [];
+async function refreshBitbrowserPanel() {
+  const urlInput = $("bitbrowser-api-url");
+  if (!urlInput) return;
+  try {
+    const cfg = await api("/api/external-browsers/bitbrowser/config");
+    urlInput.value = cfg.api_url || "http://127.0.0.1:54345";
+    const keyInput = $("bitbrowser-api-key");
+    if (keyInput) {
+      keyInput.value = "";
+      keyInput.placeholder = cfg.api_key_set ? "已保存 Token（留空保持不变）" : "未开启接口 Token 校验可留空";
+    }
+    const closeIdle = $("bitbrowser-close-idle");
+    if (closeIdle) closeIdle.checked = cfg.close_on_idle !== false;
+  } catch (e) {
+    // 忽略初始化读取失败，保持默认值
+  }
+}
+
+async function saveBitbrowserConfig() {
+  const button = evtBtn();
+  const apiUrl = ($("bitbrowser-api-url") || {}).value || "";
+  const apiKey = ($("bitbrowser-api-key") || {}).value || "";
+  const closeIdle = Boolean(($("bitbrowser-close-idle") || {}).checked);
+  await withBusy(button, "保存中", async () => {
+    try {
+      await api("/api/external-browsers/bitbrowser/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: apiUrl.trim(),
+          api_key: apiKey.trim() || null,
+          close_on_idle: closeIdle,
+        }),
+      });
+      toast("比特浏览器配置已保存", "ok");
+      await refreshBitbrowserPanel();
+    } catch (e) {
+      toast("保存失败：" + e.message, "err");
+    }
+  });
+}
+
+async function testBitbrowserConnection() {
+  const button = evtBtn();
+  const pill = $("bitbrowser-status-pill");
+  const apiUrl = ($("bitbrowser-api-url") || {}).value || "";
+  const apiKey = ($("bitbrowser-api-key") || {}).value || "";
+  await withBusy(button, "检测中", async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: apiUrl.trim() || null,
+          api_key: apiKey.trim() || null,
+        }),
+      });
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = "已连接";
+      }
+      toast(res.message || "比特浏览器 Local API 连接正常", "ok");
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "未连接";
+      }
+      toast("检测失败：" + e.message, "err", 7000);
+    }
+  });
+}
+
+function renderBitbrowserProfiles() {
+  const table = $("bitbrowser-profiles-table");
+  if (!table) return;
+  const query = String(($("bitbrowser-profile-search") || {}).value || "").trim().toLowerCase();
+  const rows = BITBROWSER_PROFILES
+    .map(item => ({ item, meta: bitbrowserProfileDisplay(item) }))
+    .filter(({ meta }) => !query || meta.searchHay.includes(query));
+  table.querySelector("tbody").innerHTML = rows.map(({ item, meta }) => {
+    const boundHtml = (item.bound_accounts || []).map(
+      b => `<span class="pill active" style="margin-right:4px">${esc((typeof PF_NAME !== "undefined" && PF_NAME[b.platform]) || b.platform)} · ${esc(b.nickname)}</span>`
+    ).join("");
+    const safeId = esc(meta.pid);
+    const showSeq = meta.seq && !meta.title.includes(`#${meta.seq}`);
+    const netText = [meta.ipCountry, meta.proxyLabel || meta.ip].filter(Boolean).join(" · ") || "代理由窗口内配置";
+    return `<tr>
+      <td>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${showSeq ? `<span class="pill bare" style="font-family:var(--mono);font-size:11px">#${esc(meta.seq)}</span>` : ""}
+          <b>${esc(meta.title)}</b>
+          <code style="font-size:11px" title="${safeId}">${esc(meta.shortId)}</code>
+        </div>
+        ${meta.remark && meta.remark !== meta.title ? `<div class="mut" style="font-size:11px;margin-top:2px">${esc(meta.remark)}</div>` : ""}
+        ${boundHtml ? `<div style="margin-top:4px">${boundHtml}</div>` : ""}
+      </td>
+      <td>
+        <div style="font-size:12px">${esc(meta.groupName || "默认分组")}</div>
+        <div class="mut" style="font-size:11px;margin-top:2px">${esc(netText)}</div>
+      </td>
+      <td class="acttd">
+        <button type="button" class="ghost sm" data-bit-import-id="${safeId}" data-bit-import-name="${esc(meta.saveName)}" onclick="importBitbrowserAccount(this.dataset.bitImportId, this.dataset.bitImportName, this)">${ic("i-plus")}免扫码导入</button>
+      </td>
+    </tr>`;
+  }).join("") || empty(3, "未匹配到比特浏览器窗口", "i-inbox", "请确认比特浏览器已创建窗口或清空搜索词");
+}
+
+async function loadBitbrowserProfiles({ silent = false } = {}) {
+  const button = silent ? null : evtBtn();
+  const wrap = $("bitbrowser-profiles-wrap");
+  const pill = $("bitbrowser-status-pill");
+  const pfSel = $("bitbrowser-import-platform");
+  if (!silent && pfSel && typeof PLATFORM === "string" && [...pfSel.options].some(o => o.value === PLATFORM)) {
+    pfSel.value = PLATFORM;
+  }
+  const run = async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/profiles?page=1&page_size=100");
+      BITBROWSER_PROFILES = res.profiles || [];
+      if (wrap) wrap.hidden = false;
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = `已连接 · ${BITBROWSER_PROFILES.length} 个窗口`;
+      }
+      renderBitbrowserProfiles();
+      if (!silent) toast(`已读取 ${BITBROWSER_PROFILES.length} 个比特浏览器窗口`, "ok");
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "连接失败";
+      }
+      if (!silent) toast("拉取比特浏览器窗口失败：" + e.message, "err", 7000);
+    }
+  };
+  if (button) await withBusy(button, "拉取中", run);
+  else await run();
+}
+
+async function importBitbrowserAccount(profileId, profileName, button) {
+  const pfSel = $("bitbrowser-import-platform");
+  const roleSel = $("bitbrowser-import-role");
+  const platform = (pfSel && pfSel.value) || (typeof PLATFORM === "string" ? PLATFORM : "xhs");
+  const accountRole = (roleSel && roleSel.value) || "publish";
+  await withBusy(button || evtBtn(), "导入中", async () => {
+    try {
+      const res = await api("/api/external-browsers/bitbrowser/import-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profile_id: profileId,
+          profile_name: profileName || "",
+          platform,
+          account_role: accountRole,
+        }),
+      });
+      const acc = res.account || {};
+      toast(`已免扫码导入比特浏览器账号：${acc.nickname || profileId}`, "ok", 6000);
+      await Promise.all([
+        refreshAccounts(),
+        loadBitbrowserProfiles({ silent: true }),
+      ]);
+      window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    } catch (e) {
+      toast("导入失败：" + e.message, "err", 8000);
+    }
+  });
+}
+
 async function refreshBrowserRuntimes() {
+  refreshBitbrowserPanel();
   const table = $("runtime-table");
   if (!table) return;
   try {
@@ -588,6 +822,7 @@ async function refreshBrowserRuntimes() {
           </div>
           <div class="mut" style="font-size:11px;margin-top:3px">版本 ${esc(runtime.version || "未知")} · ${esc(runtime.runtime_id)}</div>
           <div class="mut" style="font-size:11px;margin-top:3px;word-break:break-all"><code>${esc(runtime.executable_path)}</code></div>
+          ${runtime.compat_note ? `<div style="font-size:11px;margin-top:3px;color:var(--warn,#d97706)">${esc(runtime.compat_note)}</div>` : ""}
           ${runtime.last_error ? `<div style="font-size:11px;margin-top:3px;color:var(--danger)">${esc(runtime.last_error)}</div>` : ""}
         </td>
         <td class="acttd">
@@ -650,8 +885,12 @@ async function testBrowserRuntime(runtimeId) {
   await withBusy(button, "测试中", async () => {
     try {
       const result = await api(`/api/browser-runtimes/${encodeURIComponent(runtimeId)}/test`, { method: "POST" });
-      toast(`内核启动正常：${result.user_agent || runtimeId}`, "ok", 7000);
-    } catch (e) { toast("内核测试失败：" + e.message, "err", 7000); }
+      const readback = result.canvas_readback_ok
+        ? (result.webgl_readback_ok === false ? "Canvas 正常 / WebGL 受限" : "Canvas/WebGL 读回正常")
+        : "Canvas 读回异常";
+      const extras = [readback, result.compat_note || ""].filter(Boolean).join(" · ");
+      toast(`内核启动正常（${extras}）：${result.user_agent || runtimeId}`, "ok", 8000);
+    } catch (e) { toast("内核测试失败：" + e.message, "err", 8000); }
     await refreshBrowserRuntimes();
   });
 }
@@ -694,7 +933,10 @@ async function deleteBrowserRuntime(runtimeId) {
 function uiFingerprintEditor(account, fp, options = {}) {
   const preLogin = Boolean(options.preLogin);
   const disabled = new Set(fp.disable_spoofing || []);
-  const runtimeVersion = String((account.environment || {}).runtime_version || "");
+  const env = account.environment || {};
+  const compatDisabled = new Set(fp.compat_auto_disable_spoofing || env.compat_auto_disable_spoofing || []);
+  const compatNote = String(fp.compat_note || env.compat_note || "");
+  const runtimeVersion = String(env.runtime_version || fp.runtime_version || "");
   const runtimeMajor = Number(runtimeVersion.split(".")[0]) || 0;
   const gpuCustomSupported = runtimeMajor >= 139 && runtimeMajor < 144;
   const modeButtons = (name, options, current) => `<div class="fp-segment" data-fp-mode="${esc(name)}" role="group">` +
@@ -705,7 +947,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
     const options = [{ value: "random", label: "随机" }];
     if (custom) options.push({ value: "custom", label: "自定义", disabled: !gpuCustomSupported });
     options.push({ value: "off", label: "关闭" });
-    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>每个账号使用稳定且不同的取值</span></div>${modeButtons(name, options, current)}</div>`;
+    const desc = (name === "canvas" && compatDisabled.has("canvas"))
+      ? "当前 150 内核已自动启用防崩保护（启动时自动附加 --disable-spoofing=canvas）"
+      : "每个账号使用稳定且不同的取值";
+    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>${esc(desc)}</span></div>${modeButtons(name, options, current)}</div>`;
   };
   const platformMode = fp.platform ? "custom" : "auto";
   const brandMode = fp.brand ? "custom" : "auto";
@@ -726,6 +971,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div><span>设备类型</span><b>桌面设备</b></div>
           <div><span>指纹编号</span><b>${esc(fp.fingerprint_id || "-")}</b></div>
         </div>
+        ${compatNote ? `<div class="hint" style="margin:0 0 12px">${esc(compatNote)}</div>` : ""}
         <div class="fp-settings">
           <div class="fp-config-row"><div><b>操作系统</b><span>影响 navigator.platform 与 Client Hints</span></div>${modeButtons("platform", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], platformMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="platform">
@@ -735,7 +981,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div class="fp-config-row"><div><b>浏览器品牌与版本</b><span>影响 User-Agent 与 UA Data</span></div>${modeButtons("brand", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], brandMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="brand">
             <div class="form-field"><label for="fp-edit-brand">浏览器品牌</label><input id="fp-edit-brand" value="${esc(fp.brand || "")}" placeholder="Chrome / Edge"></div>
-            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 148.0.0.0"></div>
+            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 150.0.0.0"></div>
           </div>
           ${fp.actual_ua ? `<div class="fp-readonly"><span>User Agent</span><code>${esc(fp.actual_ua)}</code></div>` : ""}
           <div class="fp-config-row"><div><b>语言</b><span>可跟随来源 IP 自动匹配</span></div>${modeButtons("language", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.language_mode || "auto")}</div>
@@ -745,7 +991,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           </div>
           <div class="fp-config-row"><div><b>时区</b><span>可跟随来源 IP 匹配 IANA 时区</span></div>${modeButtons("timezone", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.timezone_mode || "auto")}</div>
           <div class="fp-mode-fields" data-fp-custom="timezone"><div class="form-field"><label for="fp-edit-timezone">IANA 时区</label><input id="fp-edit-timezone" value="${esc(fp.timezone || "Asia/Shanghai")}"></div></div>
-          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露本机 IP</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
+          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露真实 IP（推荐）；禁用模式同时屏蔽页面 WebRTC 与设备枚举接口</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"disable",label:"禁用"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
           <div class="fp-config-row"><div><b>地理位置权限</b><span>控制网站读取浏览器定位的权限</span></div>${modeButtons("geo-permission", [{value:"ask",label:"询问"},{value:"allow",label:"允许"},{value:"deny",label:"禁止"}], fp.geolocation_permission || "allow")}</div>
           <div class="fp-config-row"><div><b>地理位置数据</b><span>可跟随来源 IP 自动生成坐标</span></div>${modeButtons("location", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.location_mode || "auto")}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="location">
@@ -883,6 +1129,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
 async function manageFingerprint(id) {
   const account = findAnyAccount(id);
   if (!account) return;
+  if (account.browser_backend === "bitbrowser") {
+    toast("该账号已绑定比特浏览器独立窗口，硬件指纹与 WebRTC 由比特浏览器内核托管，请在比特浏览器客户端中修改窗口配置", "info", 6000);
+    return;
+  }
   let current;
   try { current = await api(`/api/accounts/${id}/fingerprint`); }
   catch (e) { toast("读取指纹失败:" + e.message, "err"); return; }

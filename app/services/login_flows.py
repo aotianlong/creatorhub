@@ -18,6 +18,7 @@ from app.account_merge import (
 )
 from app.browser import interactive_bilibili_login, interactive_channels_login, interactive_creator_login, interactive_facebook_login, interactive_instagram_login, interactive_ks_creator_login, interactive_ks_login, interactive_login, interactive_rednote_creator_login, interactive_rednote_login, interactive_tiktok_login, interactive_twitter_login, interactive_xhs_creator_login, interactive_xhs_login, interactive_youtube_login
 from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
+from app.browser.manager import format_browser_launch_error
 from app.browser.ip_fingerprint import derive_ip_fingerprint
 from app.db import get_session
 from app.models import DouyinAccount
@@ -45,7 +46,9 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                      platform: str = "douyin", proxy_choice: str = "auto",
                      browser_backend: str = "default",
                      browser_runtime_id: str = "",
-                     fingerprint_overrides: dict | None = None):
+                     fingerprint_overrides: dict | None = None,
+                     external_profile_id: str = "",
+                     external_profile_name: str = ""):
     """扫码登录。多账号隔离模型:一账号=一持久 profile。
     - 传 account_id:登录进该账号自己的 profile(重新登录/补创作者登录)。
     - 不传:用「临时 profile」登录,**只有登录成功才建账号**;关窗/超时/取消都不留残号。"""
@@ -63,6 +66,7 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
     new_fields = None
     fingerprint_fields = None
     is_fingerprint_environment = False
+    is_bitbrowser_login = False
     login_environment = {}
     nm = ("小红书账号" if platform == "xhs"
           else "海外小红书账号" if platform == "rednote"
@@ -72,6 +76,7 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
           else "Instagram账号" if platform == "instagram"
           else "Twitter账号" if platform == "twitter"
           else "Facebook账号" if platform == "facebook"
+          else "YouTube账号" if platform == "youtube"
           else "TikTok账号" if platform == "tiktok"
           else "创作者账号" if creator else "扫码账号")
     try:
@@ -123,6 +128,14 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
             requested_backend = str(browser_backend or "default").strip().lower()
             if requested_backend not in ACCOUNT_BROWSER_BACKENDS:
                 requested_backend = "default"
+            ext_profile_id = str(external_profile_id or "").strip() if requested_backend == "bitbrowser" else ""
+            ext_profile_name = str(external_profile_name or "").strip()[:120] if requested_backend == "bitbrowser" else ""
+            if requested_backend == "bitbrowser":
+                proxy = ""
+                proxy_warning = ""
+                if proxy_reservation_key:
+                    release_proxy_reservation(proxy_reservation_key)
+                    proxy_reservation_key = ""
             backend_status = getattr(app_runtime.browser, "backend_status", None)
             effective_backend = ""
             if callable(backend_status):
@@ -138,7 +151,7 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 browser_runtime_id = ""
                 fingerprint_overrides = None
             # 配置了代理或使用指纹内核时，探测真实出口归属地并对齐时区/语言/经纬度
-            if proxy or is_fingerprint_environment:
+            if (proxy or is_fingerprint_environment) and effective_backend != "bitbrowser":
                 geo = await proxies_service._proxy_geo(proxy, timeout=6)
                 if geo and geo.get("ip"):
                     fingerprint_fields = derive_ip_fingerprint(
@@ -157,6 +170,8 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 account_id=None, profile_dir=tmp_profile, identity_mode="native",
                 browser_backend=requested_backend,
                 browser_runtime_id=str(browser_runtime_id or "").strip(),
+                external_profile_id=ext_profile_id,
+                external_profile_name=ext_profile_name,
                 platform=platform,
                 proxy=proxy, ua="", viewport_w=new_fields["viewport_w"],
                 viewport_h=new_fields["viewport_h"], timezone_id=new_fields["timezone_id"],
@@ -189,9 +204,16 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
         login_environment = app_runtime.browser.environment_snapshot(identity, headless=False)
         if proxy_warning and isinstance(login_environment, dict):
             login_environment = {**login_environment, "proxy_warning": proxy_warning}
+        is_bitbrowser_login = (
+            app_runtime.browser.effective_browser_backend(identity) == "bitbrowser"
+        )
         app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
-            status="waiting", platform=platform, creator=creator,
+            status="opening", platform=platform, creator=creator,
             account_id=account_id, environment=login_environment,
+            hint=(
+                "正在调用比特浏览器打开窗口（首次启动新内核或代理检测可能需要 10~90 秒，请稍候）…"
+                if is_bitbrowser_login else "正在启动独立浏览器窗口，请稍候…"
+            ),
             warning=proxy_warning)
 
         # 2) 在统一账号/网络入口内扫码，避免与后台任务并行占用 profile。
@@ -207,6 +229,16 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 yield guarded
 
         async with _login_guard():
+            if is_bitbrowser_login:
+                # 先真正拉起并附着比特浏览器 CDP，再把前端状态切换为 waiting("浏览器已打开")
+                await app_runtime.browser.open_headed(identity, foreground=True)
+                login_environment = app_runtime.browser.environment_snapshot(identity, headless=False)
+                if proxy_warning and isinstance(login_environment, dict):
+                    login_environment = {**login_environment, "proxy_warning": proxy_warning}
+            app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
+                status="waiting", platform=platform, creator=creator,
+                account_id=account_id, environment=login_environment,
+                warning=proxy_warning)
             if platform == "xhs":
                 reauth_options = {"force_reauth": True} if account_id else {}
                 if creator:
@@ -214,10 +246,13 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                         app_runtime.browser, identity, **reauth_options)
                 else:
                     async def _xhs_verification_status(url: str) -> None:
-                        verification = (
-                            "/website-login/captcha" in str(url).lower()
-                            or "error_code=300012" in str(url).lower()
-                        )
+                        low = str(url).lower()
+                        verification = any(marker in low for marker in (
+                            "/website-login/captcha", "/website-login/error",
+                            "error_code=300011", "error_code=300012",
+                            "error_code=300013", "error_code=300015",
+                            "redcaptcha", "captcha-verify",
+                        ))
                         app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
                             status=("verification" if verification else "waiting"),
                             platform=platform,
@@ -362,6 +397,8 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                         require_proxy=False,
                         browser_backend=identity.browser_backend,
                         browser_runtime_id=identity.browser_runtime_id,
+                        external_profile_id=identity.external_profile_id,
+                        external_profile_name=identity.external_profile_name,
                         identity_mode="native", ua=identity.ua or "",
                         viewport_w=new_fields["viewport_w"],
                         viewport_h=new_fields["viewport_h"],
@@ -402,21 +439,21 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                         geo_lat=new_fields.get("geo_lat", 0.0),
                         geo_lon=new_fields.get("geo_lon", 0.0))
                     s.add(acc); s.commit(); s.refresh(acc); acc_id = acc.id
-                if creator:
+                if platform == "shipinhao":
+                    # 视频号一套登录态即读取又发布,两处都写
+                    acc.storage_state = state_json
                     acc.creator_storage_state = state_json
-                    if not is_xhs and not acc.storage_state:
+                elif platform in {"bilibili", "instagram", "twitter", "facebook", "youtube"}:
+                    # B站 / Instagram / Twitter / Facebook / YouTube 顶域登录态同时支持读取、发布与私信
+                    acc.storage_state = state_json
+                    acc.creator_storage_state = state_json
+                elif creator:
+                    acc.creator_storage_state = state_json
+                    if platform not in {"xhs", "kuaishou"} and not acc.storage_state:
                         acc.storage_state = state_json
                 elif platform == "kuaishou":
                     # 当前快手 passToken 会在 cp.kuaishou.com 自动换取创作会话；
                     # 一次主站扫码同时可读取和发布，不再要求用户重复扫“创作者登录”。
-                    acc.storage_state = state_json
-                    acc.creator_storage_state = state_json
-                elif platform == "shipinhao":
-                    # 视频号一套登录态即读取又发布,两处都写
-                    acc.storage_state = state_json
-                    acc.creator_storage_state = state_json
-                elif platform in {"bilibili", "instagram", "twitter", "facebook"}:
-                    # B站 / Instagram / Twitter / Facebook 顶域登录态同时支持读取、发布与私信
                     acc.storage_state = state_json
                     acc.creator_storage_state = state_json
                 elif platform == "rednote":
@@ -496,9 +533,9 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 environment=login_environment,
             )
 
-            if is_xhs and not creator:
-                # 主站登录已经给出 user/me（或二维码完成信号）。保留当前
-                # 账号浏览器会话，缺失资料可在同一会话中按需补全。
+            if is_xhs:
+                # 无论是主站扫码还是创作者扫码，均不立刻切换裸 HTTP 协议栈调资料接口，
+                # 避免刚登录完成 100ms 内出现浏览器/HTTP 双端 TLS+UA 撕裂触发风控。
                 profile_status = (
                     "ok" if observed_profile.get("sec_uid")
                     else "deferred")
@@ -563,16 +600,30 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
         app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
             status="error", platform=platform, creator=creator,
             account_id=account_id,
-            error=_friendly_login_error(e, platform=platform, has_proxy=bool(proxy)),
+            error=_friendly_login_error(
+                e,
+                platform=platform,
+                has_proxy=bool(proxy),
+                is_bitbrowser=is_bitbrowser_login,
+            ),
             environment=login_environment)
     finally:
         if proxy_reservation_key:
             release_proxy_reservation(proxy_reservation_key)
 
 
-def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool = False) -> str:
+def _friendly_login_error(
+    exc: Exception,
+    *,
+    platform: str = "",
+    has_proxy: bool = False,
+    is_bitbrowser: bool = False,
+) -> str:
     """Translate raw Playwright/Chromium network errors into actionable Chinese hints."""
+    from ..browser.bitbrowser import BitBrowserError, BitBrowserUnavailableError
     raw = str(exc or "").strip()
+    if isinstance(exc, (BitBrowserError, BitBrowserUnavailableError)):
+        return raw or "比特浏览器连接或启动窗口失败，请确认比特浏览器客户端已启动并登录。"
     upper = raw.upper()
     pf = str(platform or "").strip().lower()
     domestic = pf in DOMESTIC_PLATFORMS
@@ -589,6 +640,12 @@ def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool
             else "ERR_PROXY_CONNECTION_FAILED" if "ERR_PROXY_CONNECTION_FAILED" in upper
             else "ERR_TUNNEL_CONNECTION_FAILED"
         )
+        if is_bitbrowser:
+            return (
+                f"比特浏览器窗口代理连接失败（{code_hint}）："
+                "请在比特浏览器客户端检查该窗口的代理协议、账密、白名单与节点连通性"
+                "（比特浏览器模式下不使用 CreatorHub 代理池）。"
+            )
         if domestic:
             return (
                 f"代理服务器拒绝或无法访问目标站点（{code_hint}）："
@@ -601,9 +658,16 @@ def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool
         )
 
     if "ERR_PROXY_AUTH" in upper or "HTTP 407" in upper:
+        if is_bitbrowser:
+            return "比特浏览器窗口代理身份认证失败（407）：请在比特浏览器客户端检查该窗口代理的用户名与密码。"
         return "代理身份认证失败（407）：请检查该代理节点的用户名与密码是否有效。"
 
     if any(code in upper for code in ("ERR_TIMED_OUT", "TIMEOUT")):
+        if is_bitbrowser:
+            return (
+                "打开登录页超时：当前比特浏览器窗口代理响应过慢或无法直达目标站点，"
+                "请在比特浏览器客户端检测该窗口代理速度或更换更快节点后重试。"
+            )
         if overseas and not has_proxy:
             return "打开海外平台登录页超时：当前为「本机直连」，可能受本地网络环境限制，建议绑定境外独立代理后重试。"
         if has_proxy:
@@ -611,6 +675,8 @@ def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool
         return "打开登录页面超时，请检查本机网络连接后重试。"
 
     if any(code in upper for code in ("ERR_CONNECTION_CLOSED", "ERR_CONNECTION_RESET", "ERR_EMPTY_RESPONSE")):
+        if is_bitbrowser:
+            return "比特浏览器窗口访问目标站点时连接中断：请检查比特浏览器该窗口的代理节点稳定性或切换节点后重试。"
         if has_proxy and domestic:
             return (
                 "目标页面连接被重置或中断：所选代理可能拦截了国内站点流量或节点不稳定，"
@@ -619,21 +685,43 @@ def _friendly_login_error(exc: Exception, *, platform: str = "", has_proxy: bool
         if overseas and not has_proxy:
             return "连接海外平台被重置：本机直连无法稳定访问该站点，建议绑定境外独立代理后重试。"
 
+    browser_hint = format_browser_launch_error(exc)
+    if browser_hint:
+        return browser_hint
+
     return f"{type(exc).__name__}: {raw}"
 
 
 def _validate_login_browser_backend(
         value: str, runtime_id: str = "", *,
-        platform: str = "") -> tuple[str, str]:
+        platform: str = "",
+        external_profile_id: str = "") -> tuple[str, str]:
     requested = str(value or "default").strip().lower()
     runtime_id = str(runtime_id or "").strip()
+    ext_id = str(external_profile_id or "").strip()
     if requested not in ACCOUNT_BROWSER_BACKENDS:
         raise HTTPException(400, "浏览器环境取值无效")
+    if requested == "bitbrowser":
+        if not ext_id:
+            raise HTTPException(400, "使用比特浏览器登录时必须选择一个比特浏览器窗口")
+        if platform:
+            from sqlmodel import select
+            with get_session() as s:
+                conflict = s.exec(
+                    select(DouyinAccount).where(
+                        DouyinAccount.platform == platform,
+                        DouyinAccount.browser_backend == "bitbrowser",
+                        DouyinAccount.external_profile_id == ext_id,
+                    )
+                ).first()
+                if conflict is not None:
+                    raise HTTPException(
+                        409,
+                        f"该比特浏览器窗口已绑定给同平台账号「{conflict.nickname or conflict.id}」，请更换窗口或直接打开原账号重新登录",
+                    )
     status = browser_runtimes_service._browser_backend_status(requested, runtime_id)
     if not status["available"]:
         raise HTTPException(400, f"浏览器环境不可用：{status['detail']}")
-    if str(platform or "").lower() == "xhs" and requested == "default":
-        return LOCAL_BACKEND, ""
     return requested, runtime_id
 
 

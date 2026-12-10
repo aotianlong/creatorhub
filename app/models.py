@@ -116,7 +116,7 @@ class DouyinAccount(SQLModel, table=True):
     fp_viewport_mode: str = "auto"       # auto | custom
     fp_location_mode: str = "auto"       # auto | custom
     fp_geolocation_permission: str = "allow"  # ask | allow | deny
-    fp_webrtc_mode: str = "conceal"      # conceal | allow
+    fp_webrtc_mode: str = "conceal"      # conceal | disable | allow
     fp_extra_args: str = ""               # validated additional Chromium args
     geo_lat: float = 0.0          # geolocation 伪造纬度(代理体检时按出口 IP 归属地写入;0=按种子派生兜底)
     geo_lon: float = 0.0          # geolocation 伪造经度
@@ -135,10 +135,13 @@ class DouyinAccount(SQLModel, table=True):
     write_paused_until: Optional[datetime] = None  # 平台风控后暂停自动写操作
     write_pause_reason: str = ""                    # 最近一次暂停原因
     identity_mode: str = "legacy"                  # legacy=保留存量画像 | native=浏览器原生画像
-    # default=跟随全局；local=现有 Patchright/CDP；fingerprint_chromium=开源内核。
+    # default=跟随全局；local=现有 Patchright/CDP；fingerprint_chromium=开源内核；bitbrowser=外部比特浏览器。
     browser_backend: str = "default"
     # fingerprint_chromium 下绑定的具体内核运行时；空=跟随默认内核。
     browser_runtime_id: str = ""
+    # 外部指纹浏览器（比特浏览器）绑定的窗口 ID 与备注名。
+    external_profile_id: str = ""
+    external_profile_name: str = ""
     # ── 矩阵组织、职能角色与展示排序 ──
     alias: str = ""                                     # 内部备注名(优先展示/搜索)
     group_name: str = Field(default="", index=True)     # 跨平台矩阵组 / 业务分组名
@@ -1055,6 +1058,7 @@ class RemixProject(SQLModel, table=True):
     brand_kit_id: str = "default"
     spec_json: str = "{}"
     spec_hash: str = Field(default="", index=True)
+    canvas_graph_json: str = "{}"
     cover_preview_path: str = ""
     last_output_path: str = ""
     last_output_kind: str = ""                               # video | carousel | jianying_draft
@@ -1081,6 +1085,67 @@ class RemixJob(SQLModel, table=True):
     created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class RemixGenTask(SQLModel, table=True):
+    """AI 生图 / 生视频（即梦 / 可灵 / MiniMax H3 / 聚合中转）异步任务与抽卡版本表。"""
+    __table_args__ = (
+        Index("ix_remixgentask_proj_scene", "project_id", "scene_id", "id"),
+        Index("ix_remixgentask_proj_node", "project_id", "node_id", "id"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(default=0, index=True)
+    scene_id: str = Field(default="", index=True)
+    node_id: str = Field(default="", index=True)
+    kind: str = Field(default="video", index=True)             # video | image
+    provider_id: str = Field(default="", index=True)
+    provider_type: str = Field(default="minimax_h3", index=True)  # volcengine_ark | kling | minimax_h3 | openai_compatible
+    model: str = ""
+    mode: str = "t2v"                                          # t2v | i2v | first_last_frame | multimodal_ref | t2i | i2i
+    prompt: str = ""
+    negative_prompt: str = ""
+    aspect_ratio: str = "9:16"
+    duration_sec: int = 5
+    resolution: str = ""
+    generate_audio: bool = False
+    ref_inputs_json: str = "[]"
+    cache_key: str = Field(default="", index=True)
+    upstream_task_id: str = Field(default="", index=True)
+    upstream_poll_url: str = ""
+    status: str = Field(default="queued", index=True)          # queued | submitting | running | downloading | completed | failed | canceled
+    progress_pct: float = 0.0
+    stage_label: str = ""
+    output_path: str = ""
+    thumb_path: str = ""
+    tail_frame_path: str = ""
+    remote_url: str = ""
+    has_audio: bool = False
+    actual_duration_sec: float = 0.0
+    width: int = 0
+    height: int = 0
+    cached: bool = False
+    error: str = ""
+    usage_json: str = "{}"
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class RemixAsset(SQLModel, table=True):
+    """跨工程复用的角色定妆、产品主体、固定场景与画风资产库（图 + 锁定提示词 + 绑定音色）。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name: str = Field(default="", index=True)
+    kind: str = Field(default="character", index=True)          # character | product | scene | style
+    image_path: str = ""
+    extra_images_json: str = "[]"
+    prompt_dna: str = ""
+    voice_uri: str = ""
+    provider_model: str = ""
+    notes: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
