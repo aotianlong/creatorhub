@@ -686,9 +686,59 @@ async def _try_apply_options(
     return aspect_applied
 
 
-async def _upload_reference_image(page, image_path: str) -> bool:
-    """向 Grok Imagine 提示词栏上传参考图（优先直填 file input，失败回退 file chooser）。"""
-    resolved = str(Path(image_path).resolve())
+async def _grok_upload_failed_visible(page) -> bool:
+    """检测提示词区是否出现 Upload failed / 上传失败。"""
+    try:
+        for sel in ("text=Upload failed", "text=上传失败"):
+            loc = page.locator(sel)
+            if await loc.count() and await loc.first.is_visible():
+                return True
+    except Exception:
+        pass
+    body = await _body_text_lower(page)
+    return "upload failed" in body or "上传失败" in body
+
+
+async def _click_grok_upload_retry(page) -> bool:
+    """点击附件条上的重试/刷新按钮（用户手动点多次常可成功）。"""
+    selectors = (
+        'button[aria-label*="Retry" i]',
+        'button[aria-label*="重试" i]',
+        'button[aria-label*="retry upload" i]',
+        'button[title*="Retry" i]',
+        'button[title*="重试" i]',
+        '[aria-label*="Upload failed" i] button',
+        'text=Upload failed >> xpath=ancestor::*[self::div or self::li][1]//button',
+    )
+    if await human_click_first(page, selectors, timeout=2500):
+        await human_wait(page, 2000)
+        return True
+    return False
+
+
+async def _dismiss_failed_grok_attachment(page) -> None:
+    """关掉失败的附件 chip，方便下一轮重新 set_input_files。"""
+    for sel in (
+        'button[aria-label*="Remove" i]',
+        'button[aria-label*="删除" i]',
+        'button[aria-label*="Close" i]',
+        'button[aria-label*="Dismiss" i]',
+        'text=Upload failed >> xpath=ancestor::*[self::div or self::li][1]//button[last()]',
+    ):
+        try:
+            loc = page.locator(sel)
+            n = min(await loc.count(), 3)
+            for i in range(n):
+                cand = loc.nth(i)
+                if await cand.is_visible():
+                    await DEFAULT_HUMAN_ENGINE.click_locator(cand, page=page, timeout=2000)
+                    await human_wait(page, 400)
+        except Exception:
+            continue
+
+
+async def _upload_reference_image_once(page, resolved: str) -> bool:
+    """单次尝试：file input 直填，失败再走附件菜单。"""
     for sel in load_selectors("file_input"):
         try:
             loc = page.locator(sel)
@@ -698,7 +748,7 @@ async def _upload_reference_image(page, image_path: str) -> bool:
                 if "video" in acc and "image" not in acc:
                     continue
                 await cand.set_input_files(resolved, timeout=10000)
-                await human_wait(page, 1500)
+                await human_wait(page, 1800)
                 return True
         except Exception:
             continue
@@ -712,7 +762,7 @@ async def _upload_reference_image(page, image_path: str) -> bool:
                     raise RuntimeError("未找到 Upload a file 菜单项")
             chooser = await fc_info.value
             await chooser.set_files(resolved)
-            await human_wait(page, 1800)
+            await human_wait(page, 2000)
             return True
     except Exception as exc:
         _log.warning("Grok 参考图菜单上传未命中: %r", exc)
@@ -720,6 +770,84 @@ async def _upload_reference_image(page, image_path: str) -> bool:
             await page.keyboard.press("Escape")
         except Exception:
             pass
+    return False
+
+
+async def _wait_grok_upload_settle(page, *, timeout_seconds: float = 20.0) -> str:
+    """等待上传结果：ok / failed / unknown。"""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    saw_failed = False
+    while asyncio.get_running_loop().time() < deadline:
+        if await _grok_upload_failed_visible(page):
+            saw_failed = True
+            await human_wait(page, 1200)
+            if await _grok_upload_failed_visible(page):
+                return "failed"
+            return "ok"
+        try:
+            preview = page.locator(
+                'main img[src^="blob:"], main img[src*="grok" i], '
+                'main [data-testid*="attachment" i], main button:has-text(".png"), '
+                'main button:has-text(".jpg"), main button:has-text(".jpeg")'
+            )
+            if await preview.count() and await preview.first.is_visible():
+                await human_wait(page, 600)
+                if not await _grok_upload_failed_visible(page):
+                    return "ok"
+        except Exception:
+            pass
+        await human_wait(page, 700)
+    return "failed" if saw_failed else "unknown"
+
+
+async def _upload_reference_image(page, image_path: str, *, max_attempts: int = 5) -> bool:
+    """向 Grok Imagine 上传参考图；遇到 Upload failed 自动点重试/重新上传。"""
+    resolved = str(Path(image_path).resolve())
+    if not Path(resolved).is_file():
+        _log.warning("参考图不存在: %s", resolved)
+        return False
+
+    for attempt in range(1, max_attempts + 1):
+        _log.info(
+            "Grok 参考图上传 attempt %s/%s: %s",
+            attempt,
+            max_attempts,
+            Path(resolved).name,
+        )
+        started = await _upload_reference_image_once(page, resolved)
+        if not started and attempt < max_attempts:
+            await _dismiss_failed_grok_attachment(page)
+            await human_wait(page, 800)
+            continue
+        if not started:
+            return False
+
+        status = await _wait_grok_upload_settle(page, timeout_seconds=22.0)
+        if status == "ok":
+            _log.info("Grok 参考图上传成功 (attempt %s)", attempt)
+            return True
+
+        # 先点 UI 重试按钮（与用户手动操作一致），可连点几次
+        for _ in range(3):
+            if not await _grok_upload_failed_visible(page):
+                _log.info("Grok 参考图上传成功（UI 重试后）")
+                return True
+            clicked = await _click_grok_upload_retry(page)
+            if not clicked:
+                break
+            status = await _wait_grok_upload_settle(page, timeout_seconds=18.0)
+            if status == "ok":
+                _log.info("Grok 参考图上传成功（点击 Retry）")
+                return True
+
+        _log.warning(
+            "Grok 参考图 Upload failed (attempt %s/%s)，准备重新上传",
+            attempt,
+            max_attempts,
+        )
+        await _dismiss_failed_grok_attachment(page)
+        await human_wait(page, 1000)
+
     return False
 
 
@@ -1185,12 +1313,12 @@ async def _run_grok_video_attempt(
         await _try_select_video_mode(page)
 
         if image_path:
-            await _notify_stage(on_stage, "正在上传参考图到 Grok Imagine…")
-            if not await _upload_reference_image(page, image_path):
+            await _notify_stage(on_stage, "正在上传参考图到 Grok Imagine（失败将自动重试）…")
+            if not await _upload_reference_image(page, image_path, max_attempts=5):
                 snap = await _dump_debug(page, f"upload_img_{job_id}")
                 return GrokGenerationResult(
                     ok=False,
-                    error="未找到 Grok Imagine 参考图上传控件，请检查页面是否改版（已保存诊断快照）",
+                    error="参考图上传失败（已自动重试多次仍出现 Upload failed / 未找到上传控件，已保存诊断快照）",
                     debug_snapshot=snap,
                     account_status="logged_in",
                 )

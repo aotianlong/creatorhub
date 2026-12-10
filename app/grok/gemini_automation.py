@@ -184,6 +184,42 @@ def _target_gemini_url(account: dict[str, Any]) -> str:
     return GEMINI_HOME_URL
 
 
+async def _conversation_text_lower(page) -> str:
+    """只取主对话区域文本；避免侧边栏历史会话标题（如「无法生成视频」）误命中错误关键词。"""
+    for sel in ("main", '[role="main"]', "model-response"):
+        try:
+            loc = page.locator(sel).last if sel == "model-response" else page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                text = await loc.inner_text()
+                if text and text.strip():
+                    return text.lower()
+        except Exception:
+            continue
+    return await _body_text_lower(page)
+
+
+async def _start_new_gemini_chat(page) -> bool:
+    """点击「发起新对话」新开对话，隔离历史上下文。"""
+    for sel in (
+        'button:has-text("发起新对话")',
+        'a:has-text("发起新对话")',
+        'button[aria-label*="新对话"]',
+        'button[aria-label*="New chat" i]',
+        'a[aria-label*="New chat" i]',
+        'button:has-text("New chat")',
+        'a:has-text("New chat")',
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=3000)
+                await human_wait(page, 1500)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def _is_gemini_logged_in(page, ctx) -> tuple[bool, str]:
     url_l = str(getattr(page, "url", "") or "").lower()
     if any(part.lower() in url_l for part in _GEMINI_LOGIN_URL_PARTS):
@@ -555,6 +591,12 @@ async def generate_gemini_media(
                 account_status="logged_in",
             )
 
+        await _notify_stage(on_stage, "正在新开一个 Gemini 对话，隔离历史上下文…")
+        if await _start_new_gemini_chat(page):
+            await _notify_stage(on_stage, "已新开对话，历史会话内容不会串入本次生成")
+        else:
+            _log.warning("未找到 Gemini 新建对话按钮（job #%s），沿用当前对话", job_id)
+
         existing_images = set(await _collect_generated_image_urls(page))
         for u in await _collect_dom_video_urls(page):
             existing_video_urls.add(u)
@@ -633,16 +675,23 @@ async def generate_gemini_media(
                     break
 
             if poll >= 3:
-                body_l = await _body_text_lower(page)
-                for kw in _GEMINI_ERROR_KW:
-                    if kw in body_l:
-                        snap = await _dump_debug(page, f"gemini_rejected_{job_id}")
-                        return GrokGenerationResult(
-                            ok=False,
-                            error=f"Gemini 页面提示生成受限或不可用（命中：{kw}），请检查地区代理、账号额度或提示词",
-                            debug_snapshot=snap,
-                            account_status="logged_in",
-                        )
+                body_l = await _conversation_text_lower(page)
+                progressing = any(
+                    k in body_l for k in ("正在生成视频", "正在创建", "generating video", "creating your video")
+                )
+                if progressing:
+                    if poll % 6 == 0:
+                        await _notify_stage(on_stage, "Gemini (Veo) 正在生成视频，请稍候…")
+                else:
+                    for kw in _GEMINI_ERROR_KW:
+                        if kw in body_l:
+                            snap = await _dump_debug(page, f"gemini_rejected_{job_id}")
+                            return GrokGenerationResult(
+                                ok=False,
+                                error=f"Gemini 页面提示生成受限或不可用（命中：{kw}），请检查地区代理、账号额度或提示词",
+                                debug_snapshot=snap,
+                                account_status="logged_in",
+                            )
             poll += 1
             await human_wait(page, 2500)
 

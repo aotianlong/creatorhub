@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -27,6 +28,7 @@ from app.browser.manager import BrowserManager
 from .browser_automation import (
     GrokGenerationResult,
     _MP4_URL_RE,
+    _aspect_ratio_aliases,
     _body_text_lower,
     _collect_dom_video_urls,
     _detect_human_verification,
@@ -36,7 +38,9 @@ from .browser_automation import (
     _goto_with_retry,
     _has_visible_any,
     _notify_stage,
+    _orientation_kind,
     _probe_and_thumbnail,
+    _verify_video_orientation,
     _wait_for_manual_verification,
     _wait_for_prompt_ready,
 )
@@ -304,7 +308,10 @@ async def check_muse_login_status(
         )
         if page is None:
             page = pages[0] if pages else await ctx.new_page()
-            await _goto_with_retry(page, _target_muse_url(account), wait_until="domcontentloaded", timeout=45000)
+            try:
+                await _goto_with_retry(page, _target_muse_url(account), wait_until="commit", timeout=30000)
+            except Exception as exc:
+                _log.warning("登录检测导航超时（继续检查登录态）: %r", exc)
             await human_wait(page, 2500)
         ok, detail = await _is_muse_logged_in(page, ctx)
         if ok:
@@ -326,6 +333,59 @@ async def _ensure_muse_create_view(page) -> None:
         return
     if await human_click_first(page, load_muse_selectors("create_nav"), timeout=2500):
         await human_wait(page, 1800)
+
+
+def _inject_muse_aspect_prompt(prompt: str, aspect_ratio: str, *, strict: bool = False) -> str:
+    """Muse 无画幅参数，只能在提示词中写 `in exactly 16:9 aspect ratio` 这类精确措辞才会被遵循。"""
+    clean = str(prompt or "").strip()
+    kind = _orientation_kind(aspect_ratio)
+    if not kind or not clean:
+        return clean
+    ar = str(aspect_ratio or "").strip() or {"landscape": "16:9", "portrait": "9:16", "square": "1:1"}[kind]
+    label = {
+        "landscape": "landscape orientation, width greater than height",
+        "portrait": "portrait orientation, height greater than width",
+        "square": "square, equal width and height",
+    }[kind]
+    zh = {
+        "landscape": f"画面比例必须是 {ar} 横屏（宽大于高），不要输出竖屏",
+        "portrait": f"画面比例必须是 {ar} 竖屏（高大于宽），不要输出横屏",
+        "square": "画面比例必须是 1:1 正方形（宽高相等）",
+    }[kind]
+    if strict:
+        never = {
+            "landscape": "This is a STRICT requirement: never vertical 9:16.",
+            "portrait": "This is a STRICT requirement: never horizontal 16:9.",
+            "square": "This is a STRICT requirement: not wide, not tall.",
+        }[kind]
+        return (
+            f"Generate this video in exactly {ar} aspect ratio ({label}). {never}\n\n"
+            f"{clean}\n\n{zh}。"
+        )
+    return f"{clean}\n\n视频画幅：in exactly {ar} aspect ratio ({label})，{zh}。"
+
+
+async def _start_new_muse_chat(page) -> bool:
+    """点击「New side chat」新开一个会话，避免历史会话懒加载的旧视频串入本次结果。"""
+    for sel in (
+        'button[data-testid="hatch-chat-compose"]',
+        'button[aria-label="New side chat"]',
+        'button[aria-label*="New side chat" i]',
+        'button[aria-label*="New chat" i]',
+        'button[aria-label*="New conversation" i]',
+        'button:has-text("New side chat")',
+        'button:has-text("新对话")',
+        'button:has-text("新建对话")',
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() and await loc.is_visible():
+                await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=3000)
+                await human_wait(page, 2000)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 async def _try_select_muse_video_mode(page) -> bool:
@@ -355,24 +415,26 @@ async def _try_apply_muse_options(
     duration_seconds: int = 0,
     resolution: str = "",
     video_preset: str = "",
-) -> None:
-    wanted_tokens: list[str] = []
-    if aspect_ratio:
-        wanted_tokens.append(aspect_ratio)
-    if duration_seconds > 0:
-        wanted_tokens.append(f"{duration_seconds}s")
-    if resolution:
-        wanted_tokens.append(resolution)
-    if video_preset:
-        wanted_tokens.append(video_preset.capitalize())
-    if not wanted_tokens:
-        return
+) -> bool:
+    """尽力设置画幅/时长/分辨率/预设；返回画幅是否成功点选。
 
+    Muse 图生视频默认沿用参考图画幅，必须显式选择 16:9 才能出横屏；
+    点选失败不阻断提交，由提示词强化与结果画幅校验兜底。
+    """
     async def _click_tok(tok: str) -> bool:
         for sel in (
-            f'button:text-is("{tok}")',
+            f'main button:text-is("{tok}")',
+            f'[role="menu"] button:text-is("{tok}")',
+            f'[role="listbox"] button:text-is("{tok}")',
+            f'[role="dialog"] button:text-is("{tok}")',
             f'[role="menuitem"]:has-text("{tok}")',
             f'[role="option"]:has-text("{tok}")',
+            f'main button[aria-label*="{tok}" i]',
+            f'[role="menu"] button[aria-label*="{tok}" i]',
+            f'[role="dialog"] button[aria-label*="{tok}" i]',
+            f'[role="menu"] button:has-text("{tok}")',
+            f'[role="dialog"] button:has-text("{tok}")',
+            f'main button:has-text("{tok}")',
             f'button:has-text("{tok}")',
         ):
             try:
@@ -385,16 +447,41 @@ async def _try_apply_muse_options(
                 continue
         return False
 
-    remaining = [tok for tok in wanted_tokens if not await _click_tok(tok)]
-    if remaining and await human_click_first(page, load_muse_selectors("settings_trigger"), timeout=2000):
-        await human_wait(page, 500)
-        for tok in remaining:
-            await _click_tok(tok)
-        try:
-            await page.keyboard.press("Escape")
-            await human_wait(page, 250)
-        except Exception:
-            pass
+    async def _click_any_alias(aliases: tuple[str, ...]) -> bool:
+        for tok in aliases:
+            if tok and await _click_tok(tok):
+                return True
+        return False
+
+    aspect_aliases = _aspect_ratio_aliases(aspect_ratio)
+    aspect_applied = False
+    other_tokens: list[str] = []
+    if duration_seconds > 0:
+        other_tokens.append(f"{duration_seconds}s")
+    if resolution:
+        other_tokens.append(resolution)
+    if video_preset:
+        other_tokens.append(video_preset.capitalize())
+
+    if aspect_aliases:
+        aspect_applied = await _click_any_alias(aspect_aliases)
+
+    remaining = [tok for tok in other_tokens if not await _click_tok(tok)]
+    if (aspect_aliases and not aspect_applied) or remaining:
+        if await human_click_first(page, load_muse_selectors("settings_trigger"), timeout=2000):
+            await human_wait(page, 500)
+            if aspect_aliases and not aspect_applied:
+                aspect_applied = await _click_any_alias(aspect_aliases)
+            for tok in remaining:
+                await _click_tok(tok)
+            try:
+                open_pop = page.locator('[role="menu"]:visible, [role="listbox"]:visible, [role="dialog"]:visible')
+                if await open_pop.count():
+                    await page.keyboard.press("Escape")
+                    await human_wait(page, 250)
+            except Exception:
+                pass
+    return aspect_applied
 
 
 async def _upload_muse_reference_image(page, image_path: str) -> bool:
@@ -471,7 +558,7 @@ async def _fill_muse_prompt_and_submit(page, prompt: str) -> bool:
         return False
 
 
-async def generate_muse_video(
+async def _run_muse_video_attempt(
     mgr: BrowserManager,
     account: dict[str, Any],
     *,
@@ -486,8 +573,9 @@ async def generate_muse_video(
     timeout_seconds: int = 300,
     on_stage: Callable[[str], object | Awaitable[object]] | None = None,
     cancel_event: asyncio.Event | None = None,
+    strict_orientation: bool = False,
 ) -> GrokGenerationResult:
-    """在有头持久化浏览器中操作 meta.ai (Muse Video) 生成视频并下载 MP4 到本地。"""
+    """单次尝试：在有头持久化浏览器中操作 Meta Muse 生成视频并下载 MP4 到本地。"""
     identity = build_grok_identity(account)
     await _notify_stage(on_stage, "正在打开 Meta AI (Muse) 持久化浏览器…")
     ctx = await mgr.open_headed(identity, foreground=True)
@@ -533,7 +621,11 @@ async def generate_muse_video(
     try:
         target_url = _target_muse_url(account)
         await _notify_stage(on_stage, f"正在打开 {target_url} …")
-        await _goto_with_retry(page, target_url, wait_until="domcontentloaded", timeout=45000)
+        try:
+            await _goto_with_retry(page, target_url, wait_until="commit", timeout=30000)
+        except Exception as exc:
+            # muse.ai 为 SPA，commit 后页面元素仍可能陆续渲染；超时交由下方提示词就绪检测判定
+            _log.warning("打开 %s 导航超时（继续等待页面渲染）: %r", target_url, exc)
         await human_wait(page, 3000)
 
         verify_err = await _wait_for_manual_verification(
@@ -559,6 +651,11 @@ async def generate_muse_video(
             )
 
         await _ensure_muse_create_view(page)
+        await _notify_stage(on_stage, "正在新开一个 Muse 会话，隔离历史上下文…")
+        if await _start_new_muse_chat(page):
+            await _notify_stage(on_stage, "已新开会话，历史缓存片不会串入本次生成")
+        else:
+            _log.warning("未找到 Muse 新开会话按钮（job #%s），沿用当前会话", job_id)
         await _notify_stage(on_stage, "正在等待 Meta AI (Muse) 创作界面渲染完成…")
         if not await _wait_for_prompt_ready(
             page, load_muse_selectors("prompt_input"), timeout_seconds=35, cancel_event=cancel_event
@@ -576,13 +673,21 @@ async def generate_muse_video(
 
         await _notify_stage(on_stage, "正在切换到 Muse 视频模式并配置参数…")
         await _try_select_muse_video_mode(page)
-        await _try_apply_muse_options(
+        aspect_applied = await _try_apply_muse_options(
             page,
             aspect_ratio=aspect_ratio,
             duration_seconds=duration_seconds,
             resolution=resolution,
             video_preset=video_preset,
         )
+        if aspect_ratio and not aspect_applied:
+            _log.warning(
+                "Muse 画幅 UI 未点选 %s（job #%s），依赖强化提示词与结果校验",
+                aspect_ratio,
+                job_id,
+            )
+            await _notify_stage(on_stage, f"未能点选 {aspect_ratio} 画幅按钮，将用强化提示词约束画幅…")
+            await _dump_debug(page, f"muse_aspect_fail_{job_id}")
 
         if image_path:
             await _notify_stage(on_stage, "正在上传参考图到 Meta AI…")
@@ -596,8 +701,11 @@ async def generate_muse_video(
                 )
 
         listening_active["enabled"] = True
+        effective_prompt = _inject_muse_aspect_prompt(
+            prompt, aspect_ratio, strict=strict_orientation
+        )
         await _notify_stage(on_stage, "正在填写提示词并提交 Muse 视频生成…")
-        if not await _fill_muse_prompt_and_submit(page, prompt):
+        if not await _fill_muse_prompt_and_submit(page, effective_prompt):
             snap = await _dump_debug(page, f"muse_submit_{job_id}")
             return GrokGenerationResult(
                 ok=False,
@@ -609,8 +717,11 @@ async def generate_muse_video(
         await _notify_stage(on_stage, "已提交生成请求，正在等待 Meta Muse 渲染视频…")
         deadline = asyncio.get_running_loop().time() + max(60, int(timeout_seconds or 300))
         clicked_animate = False
-        chosen_video_url = ""
         poll_round = 0
+        attempted_urls: set[str] = set()
+        dup_hit: dict[str, str] = {}
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        job_dir = grok_media_dir() / f"job_{job_id}"
 
         while asyncio.get_running_loop().time() < deadline:
             if cancel_event is not None and cancel_event.is_set():
@@ -630,16 +741,63 @@ async def generate_muse_video(
                         account_status="needs_verify",
                     )
 
-            if captured_video_urls:
-                chosen_video_url = captured_video_urls[-1]
-                break
-
+            # 候选 URL = 提交后新出现的捕获/DOM 视频地址；逐个直链下载并做内容级去重，
+            # 旧聊天记录懒加载产生的缓存片会被 md5 命中丢弃，只有真正的新产物才返回
+            candidates = [
+                u
+                for u in captured_video_urls
+                if u not in existing_video_urls and u not in attempted_urls
+            ]
             for u in await _collect_dom_video_urls(page):
-                if u not in existing_video_urls:
-                    chosen_video_url = u
-                    break
-            if chosen_video_url:
-                break
+                if u not in existing_video_urls and u not in attempted_urls and u not in candidates:
+                    candidates.append(u)
+
+            for url in reversed(candidates):
+                attempted_urls.add(url)
+                seq = len(attempted_urls)
+                dest_mp4 = (job_dir / f"muse_{job_id}_{stamp}_{seq}.mp4").resolve()
+                thumb_jpg = (job_dir / f"muse_{job_id}_{stamp}_{seq}.jpg").resolve()
+                dl_ok, dl_method = await _download_video_to_file(
+                    page,
+                    ctx,
+                    url,
+                    dest_mp4,
+                    referer=MUSE_HOME_URL,
+                    download_selectors=(),
+                )
+                if not dl_ok or not dest_mp4.is_file():
+                    continue
+                digest = await asyncio.to_thread(_file_md5, dest_mp4)
+                hit = _load_muse_recent_hashes().get(digest) if digest else None
+                if hit:
+                    dup_hit = {"md5": digest, "job": str(hit.get("job_id", "?"))}
+                    try:
+                        dest_mp4.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    await _notify_stage(
+                        on_stage,
+                        f"下载到与历史 job #{hit.get('job_id')} 相同的缓存旧片，已丢弃，继续等待 Muse 新产物…",
+                    )
+                    continue
+                file_size = dest_mp4.stat().st_size
+                duration, width, height, saved_thumb = await asyncio.to_thread(
+                    _probe_and_thumbnail, dest_mp4, thumb_jpg
+                )
+                await _notify_stage(
+                    on_stage, f"Muse 视频已保存（{file_size / (1024 * 1024):.1f} MB，方式：{dl_method}）"
+                )
+                return GrokGenerationResult(
+                    ok=True,
+                    output_path=str(dest_mp4),
+                    thumb_path=saved_thumb,
+                    source_video_url=url,
+                    file_size=file_size,
+                    video_duration=duration,
+                    video_width=width,
+                    video_height=height,
+                    account_status="logged_in",
+                )
 
             if not clicked_animate and poll_round >= 3:
                 if await human_click_first(page, load_muse_selectors("animate_from_image"), timeout=1000):
@@ -664,55 +822,21 @@ async def generate_muse_video(
             poll_round += 1
             await human_wait(page, 2500)
 
-        if not chosen_video_url:
-            snap = await _dump_debug(page, f"muse_timeout_{job_id}")
+        snap = await _dump_debug(page, f"muse_timeout_{job_id}")
+        if dup_hit:
             return GrokGenerationResult(
                 ok=False,
-                error=f"等待 Meta Muse 生成视频超时（已等待 {timeout_seconds} 秒），已保存 data/debug 诊断快照",
+                error=(
+                    f"生成结果与历史产物 job #{dup_hit['job']} 完全相同"
+                    f"（md5={dup_hit['md5'][:12]}，疑似 Muse 缓存旧片），已拒绝返回"
+                ),
                 debug_snapshot=snap,
                 account_status="logged_in",
             )
-
-        await human_wait(page, 1800)
-        await _notify_stage(on_stage, "Muse 视频已生成，正在下载 MP4 到本地…")
-
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        job_dir = grok_media_dir() / f"job_{job_id}"
-        dest_mp4 = (job_dir / f"muse_{job_id}_{stamp}.mp4").resolve()
-        thumb_jpg = (job_dir / f"muse_{job_id}_{stamp}.jpg").resolve()
-
-        dl_ok, dl_method = await _download_video_to_file(
-            page,
-            ctx,
-            chosen_video_url,
-            dest_mp4,
-            referer=MUSE_HOME_URL,
-            download_selectors=load_muse_selectors("download_button"),
-        )
-        if not dl_ok or not dest_mp4.is_file():
-            snap = await _dump_debug(page, f"muse_download_{job_id}")
-            return GrokGenerationResult(
-                ok=False,
-                source_video_url=chosen_video_url,
-                error=f"已检测到 Muse 生成视频，但下载到本地失败（{dl_method}）",
-                debug_snapshot=snap,
-                account_status="logged_in",
-            )
-
-        file_size = dest_mp4.stat().st_size
-        duration, width, height, saved_thumb = await asyncio.to_thread(
-            _probe_and_thumbnail, dest_mp4, thumb_jpg
-        )
-        await _notify_stage(on_stage, f"Muse 视频已保存（{file_size / (1024 * 1024):.1f} MB，方式：{dl_method}）")
         return GrokGenerationResult(
-            ok=True,
-            output_path=str(dest_mp4),
-            thumb_path=saved_thumb,
-            source_video_url=chosen_video_url,
-            file_size=file_size,
-            video_duration=duration,
-            video_width=width,
-            video_height=height,
+            ok=False,
+            error=f"等待 Meta Muse 生成视频超时（已等待 {timeout_seconds} 秒），已保存 data/debug 诊断快照",
+            debug_snapshot=snap,
             account_status="logged_in",
         )
     except asyncio.CancelledError:
@@ -733,3 +857,160 @@ async def generate_muse_video(
             await page.close()
         except Exception:
             pass
+
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cleanup_muse_result_files(result: GrokGenerationResult) -> None:
+    for bad in (result.output_path, result.thumb_path):
+        if bad:
+            try:
+                Path(bad).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _muse_hashes_path() -> Path:
+    return grok_data_dir() / "muse_recent_hashes.json"
+
+
+def _load_muse_recent_hashes() -> dict[str, dict]:
+    p = _muse_hashes_path()
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception as exc:
+        _log.warning("读取 muse_recent_hashes.json 失败: %r", exc)
+    return {}
+
+
+def _save_muse_recent_hashes(hashes: dict[str, dict]) -> None:
+    p = _muse_hashes_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(hashes, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as exc:
+        _log.warning("写入 muse_recent_hashes.json 失败: %r", exc)
+
+
+def _guard_muse_duplicate_result(
+    account: dict[str, Any],
+    job_id: int,
+    result: GrokGenerationResult,
+) -> GrokGenerationResult:
+    """产物 md5 与历史记录比对；命中则拒绝返回，防止 Muse 反复下载同一条缓存片。"""
+    path = str(result.output_path or "")
+    if not result.ok or not path:
+        return result
+    mp4 = Path(path)
+    if not mp4.is_file():
+        return result
+    digest = _file_md5(mp4)
+    hashes = _load_muse_recent_hashes()
+    hit = hashes.get(digest)
+    if hit:
+        _log.warning(
+            "Muse 产物与历史 job #%s 完全重复（md5=%s），拒绝返回",
+            hit.get("job_id"),
+            digest[:12],
+        )
+        return GrokGenerationResult(
+            ok=False,
+            source_video_url=result.source_video_url,
+            error=(
+                f"生成结果与历史产物 job #{hit.get('job_id')} 完全相同"
+                f"（md5={digest[:12]}，疑似 Muse 缓存旧片），已拒绝返回"
+            ),
+            account_status=result.account_status,
+        )
+    hashes[digest] = {
+        "job_id": job_id,
+        "account_id": account.get("id"),
+        "at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+    }
+    if len(hashes) > 50:
+        ordered = sorted(hashes.items(), key=lambda kv: str(kv[1].get("at") or ""))
+        hashes = dict(ordered[-50:])
+    _save_muse_recent_hashes(hashes)
+    return result
+
+
+async def generate_muse_video(
+    mgr: BrowserManager,
+    account: dict[str, Any],
+    *,
+    job_id: int,
+    mode: str = "text_to_video",
+    prompt: str = "",
+    image_path: str = "",
+    aspect_ratio: str = "",
+    duration_seconds: int = 0,
+    resolution: str = "",
+    video_preset: str = "",
+    timeout_seconds: int = 300,
+    on_stage: Callable[[str], object | Awaitable[object]] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> GrokGenerationResult:
+    """执行 Muse 视频生成：画幅校验 + 最多 1 次强化画幅重试 + 重复缓存片拦截。"""
+    common = dict(
+        mode=mode,
+        prompt=prompt,
+        image_path=image_path,
+        aspect_ratio=aspect_ratio,
+        duration_seconds=duration_seconds,
+        resolution=resolution,
+        video_preset=video_preset,
+        timeout_seconds=timeout_seconds,
+        on_stage=on_stage,
+        cancel_event=cancel_event,
+    )
+    result = await _run_muse_video_attempt(
+        mgr, account, job_id=job_id, strict_orientation=False, **common
+    )
+    result = _guard_muse_duplicate_result(account, job_id, result)
+    if not result.ok or not _orientation_kind(aspect_ratio):
+        return result
+
+    ok_orient, reason = _verify_video_orientation(
+        result.video_width, result.video_height, aspect_ratio
+    )
+    if ok_orient:
+        return result
+
+    _cleanup_muse_result_files(result)
+    if cancel_event is not None and cancel_event.is_set():
+        return GrokGenerationResult(ok=False, error="任务已取消", account_status="logged_in")
+
+    await _notify_stage(
+        on_stage,
+        f"画幅不符（{reason}），正在强化画幅指令自动重试（1/1）…",
+    )
+    retry_res = await _run_muse_video_attempt(
+        mgr, account, job_id=job_id, strict_orientation=True, **common
+    )
+    retry_res = _guard_muse_duplicate_result(account, job_id, retry_res)
+    if not retry_res.ok:
+        return retry_res
+
+    ok_retry, reason_retry = _verify_video_orientation(
+        retry_res.video_width, retry_res.video_height, aspect_ratio
+    )
+    if ok_retry:
+        return retry_res
+
+    _cleanup_muse_result_files(retry_res)
+    return GrokGenerationResult(
+        ok=False,
+        source_video_url=retry_res.source_video_url,
+        error=f"画幅校验失败（重试后仍不符）：{reason_retry}",
+        account_status=retry_res.account_status or "logged_in",
+    )

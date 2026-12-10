@@ -377,27 +377,56 @@ async def _apply_douyin_cover(page, cover_path: str, fc_state: dict, on_stage=No
             return "已打开抖音封面编辑弹窗，但未找到封面图片上传控件"
 
         await human_wait(page, 1500)
-        confirmed = False
-        for _ in range(6):
-            modal_vis = False
+
+        async def _modal_open() -> bool:
             try:
-                modal_vis = bool(await page.evaluate(
+                return bool(await page.evaluate(
                     "() => !!document.querySelector('.semi-modal, [role=\"dialog\"]')"
                 ))
             except Exception:
-                modal_vis = False
-            if not modal_vis and confirmed:
+                return False
+
+        async def _confirm_ready() -> bool:
+            """封面图上传/处理中「完成」常为禁用态；等它真正可点再点。"""
+            try:
+                return bool(await page.evaluate(
+                    """() => [...document.querySelectorAll(
+ '.semi-modal button, [role="dialog"] button')]
+                        .filter(b => /完成|确定|确认/.test(b.textContent || ''))
+                        .some(b => !b.disabled && b.offsetParent !== null)"""
+                ))
+            except Exception:
+                return True
+
+        ready_deadline = asyncio.get_running_loop().time() + 90
+        while not await _confirm_ready():
+            if asyncio.get_running_loop().time() > ready_deadline:
+                break
+            await human_wait(page, 1000)
+
+        confirmed = False
+        modal_closed = False
+        for _ in range(8):
+            if confirmed and not await _modal_open():
+                modal_closed = True
                 break
             clicked = await _click_first(page, _COVER_CONFIRM_SEL, timeout=2500)
             if clicked:
                 confirmed = True
-                await human_wait(page, 1000)
+                await human_wait(page, 1200)
             else:
                 if confirmed:
                     break
                 await human_wait(page, 600)
+        if confirmed and not modal_closed:
+            await human_wait(page, 1500)
+            modal_closed = not await _modal_open()
         if not confirmed:
             return "已选择抖音自定义封面图，但未找到弹窗「完成/确定」按钮"
+        if not modal_closed:
+            # 弹窗没关 = 封面未保存；此处若返回成功，后续 Escape 会把封面丢掉、
+            # 点「发布」又会被抖音重新弹出的封面窗遮罩挡住（任务停在 uncertain）。
+            return "抖音封面弹窗点「完成」后仍未关闭（封面可能仍在上传/处理），已停止提交以防封面未保存"
         _log("已完成抖音自定义视频封面设置")
         return ""
     except Exception as exc:
