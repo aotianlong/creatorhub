@@ -300,6 +300,102 @@ async def _apply_kuaishou_cover(page, cover_path: str, on_stage=None) -> str:
             pass
 
 
+async def _visible_text_in_frames(orig_visible_text, page, keywords) -> str:
+    """先走上游主文档检测，未命中时再逐个搜索子 frame。
+
+    快手上传阶段的「快手APP，扫码验证」弹窗常驻留在 iframe 中，
+    上游 ``_visible_text`` 只搜主文档会漏检，导致验证弹窗出现后
+    上传卡在 0% 直到停滞超时被杀，而不是停下来等用户扫码。
+    """
+    hit = await orig_visible_text(page, keywords)
+    if hit:
+        return hit
+    try:
+        frames = [f for f in (page.frames or []) if f != page.main_frame]
+    except Exception:
+        return ""
+    for keyword in keywords:
+        for frame in frames:
+            try:
+                loc = frame.get_by_text(keyword, exact=False)
+                cnt = min(await loc.count(), 8)
+                for index in range(cnt):
+                    if await loc.nth(index).is_visible():
+                        return keyword
+            except Exception:
+                continue
+    return ""
+
+
+async def _wait_upload_complete(page, timeout_ms: int, on_stage=None,
+                                net_monitor=None, size_label: str = "") -> str:
+    """上游 ``_wait_upload_complete`` 的本地替代：验证弹窗可见时暂停停滞计时。
+
+    与上游实现保持一致，仅新增一处：检测到人工安全验证时调用
+    ``tracker.pause_stall()``（上游为该场景预留的接口），把等待预算
+    从停滞阈值（约 240 秒）延长到硬上限（默认 900 秒），给用户留出
+    打开快手 App 扫码的时间；验证消失后停滞计时自动恢复。
+    通过动态读取上游模块常量/函数保持与上游后续更新兼容。
+    """
+    tracker = _publish.UploadProgressTracker(max(30.0, timeout_ms / 1000.0))
+    last_prog = ""
+    verify_notified = ""
+    verify_kw = tuple(getattr(_publish, "_VERIFY_KW", ()) or ())
+    progress_sel = tuple(getattr(_publish, "_PROGRESS_SEL", ()) or ())
+    while True:
+        err = await _publish._upload_error_message(page)
+        if err:
+            return f"快手媒体上传失败: {err}"
+        verify_hit = await _publish._visible_text(page, verify_kw)
+        verify_just_notified = False
+        if verify_hit and verify_hit != verify_notified:
+            verify_notified = verify_hit
+            verify_just_notified = True
+            _publish._log(f"快手上传阶段出现安全验证({verify_hit})，等待用户在浏览器窗口人工完成")
+            await _publish._notify_stage(
+                on_stage,
+                f"快手上传触发安全验证（{verify_hit}），请在弹出的浏览器窗口中人工完成验证…",
+            )
+        busy_prog = ""
+        for sel in progress_sel:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    txt = (await loc.inner_text() or "").strip()
+                    if txt and "100%" not in txt:
+                        busy_prog = txt
+                        break
+            except Exception:
+                continue
+        if not busy_prog:
+            return ""
+        tracker.note_activity(f"uploading:{busy_prog}", phase="uploading", label=busy_prog)
+        if busy_prog != last_prog:
+            last_prog = busy_prog
+            # 验证提示刚发出时不用进度文案覆盖它；进度变化后自然恢复更新
+            if not verify_just_notified:
+                await _publish._notify_stage(on_stage, f"正在上传媒体（{busy_prog}）…")
+        if net_monitor is not None and net_monitor.consume_new():
+            tracker.note_pulse(phase="uploading")
+        if verify_hit:
+            # 验证弹窗挡住了上传：暂停停滞计时，等待用户扫码（硬上限仍生效）
+            tracker.pause_stall()
+        reason = tracker.timeout_reason()
+        if reason:
+            if verify_hit or verify_notified:
+                vkw = verify_hit or verify_notified
+                return f"快手上传触发安全验证（{vkw}），请先在弹出的快手窗口完成人工验证后再重试"
+            size_part = f"文件 {size_label}，" if size_label else ""
+            prog_part = f"最后进度：{tracker.last_label}，" if tracker.last_label else ""
+            hint = (
+                "可在「系统设置 → 专家参数」调大「发布上传等待上限（秒）」后重试"
+                if reason == "hard_cap"
+                else "长时间无进展，请检查网络或视频格式/大小后重试"
+            )
+            return f"快手媒体上传超时（{size_part}{prog_part}已等待 {int(round(tracker.elapsed()))} 秒）；{hint}"
+        await _publish.human_wait(page, 1200)
+
+
 def install_kuaishou_publish_patch():
     """幂等地将本地增强挂载到 ``app.platforms.kuaishou.publish``。"""
     if getattr(_publish, "_ks_local_patch_installed", False):
@@ -388,6 +484,25 @@ def install_kuaishou_publish_patch():
             _run_state_var.reset(token)
 
     _publish.publish_kuaishou = _patched_publish_kuaishou
+
+    # 6. _visible_text 增加子 frame 搜索：识别 iframe 中的「扫码验证」弹窗
+    if hasattr(_publish, "_visible_text"):
+        _orig_visible_text = _publish._visible_text
+
+        @functools.wraps(_orig_visible_text)
+        async def _patched_visible_text(page, keywords) -> str:
+            return await _visible_text_in_frames(_orig_visible_text, page, keywords)
+
+        _publish._visible_text = _patched_visible_text
+    else:
+        _publish._pub_log.warning("kuaishou publish_patch: 上游缺少 _visible_text，跳过验证弹窗检测补丁")
+
+    # 7. 上传等待：验证弹窗可见时暂停停滞计时，给用户留出扫码时间
+    if hasattr(_publish, "_wait_upload_complete"):
+        _publish._wait_upload_complete = _wait_upload_complete
+    else:
+        _publish._pub_log.warning("kuaishou publish_patch: 上游缺少 _wait_upload_complete，跳过扫码等待补丁")
+
     _publish._ks_local_patch_installed = True
     return _patched_publish_kuaishou
 
