@@ -1176,5 +1176,301 @@ class RemixAsset(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 
+class GrowthWatchIdReservation(SQLModel, table=True):
+    """作品增长监控独立 ID 水位表，避免删除后复用旧任务 ID。"""
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+
+
+class WorkGrowthWatch(SQLModel, table=True):
+    """作品播放量/点赞量等数据增长监控任务。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    scope_kind: str = Field(default="account", index=True)    # account | creator | work
+    account_id: Optional[int] = Field(default=None, index=True)
+    target_url: str = ""
+    target_id_ref: str = Field(default="", index=True)        # work: item_id; creator: sec_uid/mid/handle; account: self uid
+    xsec_token: str = ""
+    object_nonce_id: str = ""
+    author_unique_id: str = ""
+    title: str = ""
+    avatar: str = ""
+    alias: str = ""
+    group_name: str = Field(default="", index=True)
+    tags: str = "[]"
+    # 监控范围（仅 account / creator 生效）
+    recent_works: int = 10                                    # 0=不限数量(抓取侧安全封顶 100)
+    recent_days: int = 14                                     # 0=不限发布天数
+    # 二期：深度详情补全与作品健康/0播联动
+    enrich_detail_metrics: bool = False                       # 是否逐条补全列表缺失指标（YT点赞/B站点赞收藏/XHS创作后台阅读）
+    enrich_detail_limit: int = 10                             # 单轮最多深度补全条数(1~20)
+    health_alert_enabled: bool = False                        # 是否开启作品健康异常(违规/下架/限流)与持续0播预警
+    zero_play_hours: float = 6.0                              # 发布满 N 小时仍 0 播触发限流预警
+    # 采集周期与开关
+    interval_seconds: int = 1800                              # 300~86400
+    enabled: bool = Field(default=True, index=True)
+    # 通知策略
+    notify_enabled: bool = True
+    notify_channel_ids_json: str = "[]"                       # 空=所有订阅 work_growth 的已启用渠道；非空=指定渠道 ID 列表
+    repeat_interval_seconds: int = 3600                       # 重复通知冷却秒数(0=不冷却)
+    alert_on_baseline: bool = False                           # 首采建基线时累计值超阈是否立刻通知
+    merge_notifications: bool = True                          # 单轮多条命中合并为一条摘要推送
+    # 运行态汇总
+    tracked_work_count: int = 0
+    snapshot_count: int = 0
+    alert_count: int = 0
+    last_scan_at: Optional[datetime] = None
+    last_success_at: Optional[datetime] = None
+    last_error: str = ""
+    consecutive_failures: int = 0
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WorkGrowthRule(SQLModel, table=True):
+    """单个作品增长监控任务下的预警规则（支持多目标组合）。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    name: str = ""
+    metric: str = Field(default="like_count", index=True)     # play_count | like_count | comment_count | collect_count | share_count
+    condition_type: str = Field(default="total", index=True)  # total | delta | rate_per_hour | window_delta
+    threshold: float = 0.0
+    window_minutes: int = 60                                  # condition_type=window_delta 时的滑动窗口分钟数(15~10080)
+    once_per_work: bool = True                                # 累计里程碑每条作品仅触发一次
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WorkTrackedItem(SQLModel, table=True):
+    """增长监控当前追踪的作品档案与最近一次有效统计（加速列表/看板查询）。"""
+    __table_args__ = (
+        Index("ux_worktrackeditem_watch_item", "watch_id", "item_id", unique=True),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    platform: str = Field(default="douyin", index=True)
+    item_id: str = Field(default="", index=True)
+    title: str = ""
+    author_name: str = ""
+    cover_url: str = ""
+    source_url: str = ""
+    media_type: str = "video"
+    publish_time: int = 0
+    # 严格区分 None（平台未返回/不可获取）与 0（明确为 0）
+    play_count: Optional[int] = None
+    like_count: Optional[int] = None
+    comment_count: Optional[int] = None
+    collect_count: Optional[int] = None
+    share_count: Optional[int] = None
+    # 最近相邻有效快照的增量与增速
+    play_delta: Optional[int] = None
+    like_delta: Optional[int] = None
+    comment_delta: Optional[int] = None
+    collect_delta: Optional[int] = None
+    share_delta: Optional[int] = None
+    play_rate_per_hour: Optional[float] = None
+    like_rate_per_hour: Optional[float] = None
+    comment_rate_per_hour: Optional[float] = None
+    collect_rate_per_hour: Optional[float] = None
+    share_rate_per_hour: Optional[float] = None
+    last_interval_seconds: int = 0
+    last_gap_break: bool = False
+    metrics_approx_json: str = "{}"                           # JSON: {"play_count": true, ...}
+    work_status: str = ""                                     # 平台返回的审核/可见状态文案（视频号/B站/小红书创作中心等）
+    zero_play_alerted: bool = False                           # 已就持续 0 播发过预警（单作品去重）
+    status_alerted: str = ""                                  # 已就此异常状态发过预警
+    detail_enriched: bool = False                             # 最近一次是否经过详情/创作后台深度补全
+    snapshot_count: int = 0
+    first_captured_at: Optional[datetime] = None
+    last_captured_at: Optional[datetime] = None
+    active_in_scope: bool = Field(default=True, index=True)
+
+
+class WorkMetricSnapshot(SQLModel, table=True):
+    """作品指标历史时序快照表（仅在成功采集时写入，严禁写入失败脏点）。"""
+    __table_args__ = (
+        Index("ix_workmetricsnapshot_watch_item_ts", "watch_id", "item_id", "captured_at"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    platform: str = Field(default="douyin", index=True)
+    item_id: str = Field(default="", index=True)
+    play_count: Optional[int] = None
+    like_count: Optional[int] = None
+    comment_count: Optional[int] = None
+    collect_count: Optional[int] = None
+    share_count: Optional[int] = None
+    play_delta: Optional[int] = None
+    like_delta: Optional[int] = None
+    comment_delta: Optional[int] = None
+    collect_delta: Optional[int] = None
+    share_delta: Optional[int] = None
+    play_rate_per_hour: Optional[float] = None
+    like_rate_per_hour: Optional[float] = None
+    comment_rate_per_hour: Optional[float] = None
+    collect_rate_per_hour: Optional[float] = None
+    share_rate_per_hour: Optional[float] = None
+    interval_seconds: int = 0
+    is_baseline: bool = False
+    is_gap_break: bool = False
+    is_approx: bool = False
+    source: str = ""
+    captured_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class WorkGrowthAlertState(SQLModel, table=True):
+    """按 (watch_id, item_id, rule_id) 记录预警冷却与里程碑去重状态。"""
+    __table_args__ = (
+        Index("ux_workgrowthalertstate_scope", "watch_id", "item_id", "rule_id", unique=True),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    item_id: str = Field(default="", index=True)
+    rule_id: int = Field(index=True)
+    last_triggered_at: Optional[datetime] = None
+    last_value: Optional[float] = None
+    trigger_count: int = 0
+    completed_once: bool = False
+
+
+class WorkGrowthAlertLog(SQLModel, table=True):
+    """作品增长预警触发历史记录。"""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    watch_id: int = Field(index=True)
+    rule_id: Optional[int] = Field(default=None, index=True)
+    platform: str = Field(default="douyin", index=True)
+    item_id: str = Field(default="", index=True)
+    work_title: str = ""
+    work_url: str = ""
+    rule_label: str = ""
+    metric: str = ""
+    condition_type: str = ""
+    threshold: float = 0.0
+    current_value: Optional[int] = None
+    delta_value: Optional[int] = None
+    rate_per_hour: Optional[float] = None
+    notify_sent: bool = False
+    notify_detail: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+# ─────────── 全平台首页个性化推荐流采集 ───────────
+class FeedTaskIdReservation(SQLModel, table=True):
+    """Keep deleted feed collection task IDs from being assigned to new tasks."""
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+
+
+class FeedCollectionTask(SQLModel, table=True):
+    """多平台首页个性化推荐流采集任务（按平台 + 账号 + 频道独立配置与调度）。"""
+    __table_args__ = (
+        Index(
+            "ux_feedcollectiontask_scope",
+            "platform",
+            "account_id",
+            "feed_channel",
+            unique=True,
+        ),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    # 0 仅用于视频号本机桌面微信通道；其余 10 平台绑定有效登录账号 ID
+    account_id: int = Field(default=0, index=True)
+    name: str = ""
+    feed_channel: str = Field(default="recommend", index=True)  # recommend | for_you | home | explore | reels
+    schedule_mode: str = Field(default="manual", index=True)   # manual | interval
+    enabled: bool = Field(default=True, index=True)            # True=运行中/允许触发; False=已暂停
+    interval_seconds: int = 3600                               # 定时采集间隔(受平台级风控下限约束)
+    max_items_per_run: int = 20                                # 单次采集数量上限(受平台级硬顶约束)
+    download_dir: str = ""                                     # 勾选下载时默认目录(空=全局默认)
+    video_quality: str = "highest"                             # 勾选下载时默认画质
+    # ── 运行态与风控自保状态 ──
+    last_scan_at: Optional[datetime] = None
+    last_success_at: Optional[datetime] = None
+    last_manual_run_at: Optional[datetime] = None
+    last_run_fetched: int = 0
+    last_run_new: int = 0
+    total_discovered: int = 0
+    daily_run_date: str = ""                                   # YYYY-MM-DD (账号时区/UTC)
+    daily_run_count: int = 0                                   # 当日主动执行次数（受平台日上限保护）
+    consecutive_failures: int = 0                              # 连续失败计数（达阈值自动暂停）
+    auto_paused_reason: str = ""                               # 触发风控/失效自动暂停原因
+    last_error: str = ""
+    blocked_reason: str = ""
+    blocked_signal: str = ""
+    blocked_at: Optional[datetime] = None
+    next_allowed_at: Optional[datetime] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
+class FeedWork(SQLModel, table=True):
+    """首页推荐流去重作品实体主表（按 platform + item_id 全局唯一，采下分离）。"""
+    __table_args__ = (
+        Index("ux_feedwork_platform_item", "platform", "item_id", unique=True),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    platform: str = Field(default="douyin", index=True)
+    item_id: str = Field(default="", index=True)
+    source_url: str = ""
+    desc: str = ""
+    media_type: str = Field(default="video", index=True)       # video | images | text
+    cover_url: str = ""
+    author_id: str = ""
+    author_name: str = ""
+    author_avatar: str = ""
+    author_unique_id: str = ""                                 # TikTok/视频号等规范链接所需作者名
+    publish_time: int = 0                                      # 发布时间(unix 秒, 平台未给为 0)
+    duration: int = 0                                          # 时长(秒)
+    # 最新互动快照（None 表示平台在列表页未返回该指标）
+    like_count: Optional[int] = None
+    comment_count: Optional[int] = None
+    collect_count: Optional[int] = None
+    share_count: Optional[int] = None
+    play_count: Optional[int] = None
+    # 延迟下载所需刷新凭据/直链快照
+    media_json: str = "[]"
+    xsec_token: str = ""
+    xsec_source: str = ""
+    object_nonce_id: str = ""                                  # 视频号原生协议刷新详情所需
+    # 采下分离状态（默认 skipped，仅用户勾选后才触发异步下载）
+    download_status: str = Field(default="skipped", index=True)  # skipped | pending | downloading | done | failed
+    local_path: str = ""
+    download_error: str = ""
+    quality: str = ""
+    # 跨账号去重与发现聚合统计
+    first_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    last_seen_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    discovery_count: int = Field(default=1, index=True)
+    distinct_account_count: int = Field(default=1, index=True)
+    last_account_id: int = Field(default=0, index=True)        # 最近发现该作品的账号 ID（便于下载补拉选号）
+
+
+class FeedDiscovery(SQLModel, table=True):
+    """不同账号/不同批次发现同一推荐作品的独立流水记录（1:N 关联 FeedWork）。"""
+    __table_args__ = (
+        Index("ix_feeddiscovery_work_acc_ts", "work_id", "account_id", "discovered_at"),
+        Index("ix_feeddiscovery_task_ts", "task_id", "discovered_at"),
+        Index("ix_feeddiscovery_pf_acc_ts", "platform", "account_id", "discovered_at"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    work_id: int = Field(index=True)
+    task_id: int = Field(default=0, index=True)
+    platform: str = Field(default="douyin", index=True)
+    account_id: int = Field(default=0, index=True)
+    account_label: str = ""                                    # 发现时的账号昵称/备注或「本机微信通道」
+    run_id: str = Field(default="", index=True)                # 同次采集批次标识
+    capture_mode: str = Field(default="active", index=True)    # active | passive
+    feed_channel: str = "recommend"
+    position: int = 0                                          # 本次推荐流中的顺序位次(1-based)
+    metrics_snapshot_json: str = "{}"                          # 发现当时的互动数据快照 JSON
+    discovered_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+
+
 # 语义化多平台账号模型别名（底层物理表名保留 douyinaccount 以兼容存量 SQLite 数据库）
 PlatformAccount = DouyinAccount

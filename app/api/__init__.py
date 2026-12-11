@@ -26,7 +26,9 @@ from . import diagnostics
 from . import share_downloads
 from . import platform_tools
 from . import collections
+from . import feed_collections
 from . import monitors
+from . import growth_watches
 from . import reports
 from . import comments
 from . import danmaku
@@ -77,7 +79,9 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(share_downloads.router)
     app.include_router(platform_tools.router)
     app.include_router(collections.router)
+    app.include_router(feed_collections.router)
     app.include_router(monitors.router)
+    app.include_router(growth_watches.router)
     app.include_router(reports.router)
     app.include_router(comments.router)
     app.include_router(danmaku.router)

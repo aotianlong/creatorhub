@@ -3,7 +3,7 @@
   <div class="card" data-section="targets">
     <div class="card-head">
       <span class="card-ic"><svg><use href="#i-target"/></svg></span>
-      <h2>监控列表 <span class="sub">运行中</span></h2>
+      <h2>监控列表 <span class="sub" id="mon-list-sub"></span></h2>
     </div>
     <div class="manage-toolbar">
       <input type="search" id="mon-search" placeholder="搜索用户或别名" aria-label="搜索监控目标" oninput="onMonitorFilter()">
@@ -456,6 +456,16 @@
         </div>
       </div>
     </div>
+  </section>
+
+  <!-- ───────── 作品增长监控与预警（多平台时序追踪与阈值通知） ───────── -->
+  <section data-panel="growth-monitor" style="display:none">
+    <div id="wb-growth-monitor-root" class="wb-react-island"></div>
+  </section>
+
+  <!-- ───────── 全平台首页个性化推荐流采集（采下分离、全局去重、分账号发现记录） ───────── -->
+  <section data-panel="feed-collections" style="display:none">
+    <div id="wb-feed-collections-root" class="wb-react-island"></div>
   </section>
 
   <!-- ───────── 账号管理(矩阵跨号对比大盘 + 聚合私信 + 单账号明细) ───────── -->
