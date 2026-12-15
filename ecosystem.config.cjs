@@ -40,6 +40,9 @@ module.exports = {
         PYTHONUNBUFFERED: '1',
         PYTHONIOENCODING: 'utf-8',
         CREATORHUB_LOG_DIR: LOG_DIR,
+        // 有头发布需要 X：用 Xvfb :99（-ac 免鉴权），避免 mutter XAUTHORITY 对不上
+        DISPLAY: ':99',
+        XAUTHORITY: '',
       },
     },
   ],

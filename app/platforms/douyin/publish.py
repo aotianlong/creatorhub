@@ -911,7 +911,7 @@ async def publish_douyin(mgr: BrowserManager, identity: Identity,
             # 等表单编辑器挂载后先关闭引导气泡并填表，再确认上传进度条完成
             await _notify_stage(on_stage, "正在等待编辑表单加载…")
             edit_timeout = (
-                min(300_000, max(120_000, eff_upload_timeout * 1000 // 3))
+                min(600_000, max(180_000, eff_upload_timeout * 1000 // 2))
                 if media_type == "video"
                 else 60_000
             )
