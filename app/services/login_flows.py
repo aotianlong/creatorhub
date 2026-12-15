@@ -21,7 +21,7 @@ from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
 from app.browser.manager import format_browser_launch_error
 from app.browser.ip_fingerprint import derive_ip_fingerprint
 from app.db import get_session
-from app.models import DouyinAccount
+from app.models import AccountRiskState, DouyinAccount
 from app.platforms.rednote import parse_rednote_self_user
 from app.platforms.tiktok import parse_tiktok_app_context
 from app.platforms.xhs import parse_self_user as parse_xhs_self_user
@@ -483,6 +483,14 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 if acc.identity_mode == "native" and identity.ua:
                     acc.ua = identity.ua
                 acc.status = "active"
+                if platform == "xhs":
+                    if creator:
+                        acc.xhs_creator_expired = False
+                    else:
+                        acc.xhs_read_expired = False
+                acc.login_revision += 1
+                login_revision = acc.login_revision
+                acc.keepalive_note = "已更新登录信息"
                 s.add(acc); s.commit()
 
             if fresh_account and acc_id is not None:
@@ -533,15 +541,15 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                 environment=login_environment,
             )
 
-            if is_xhs:
+            if is_xhs or is_rednote:
                 # 无论是主站扫码还是创作者扫码，均不立刻切换裸 HTTP 协议栈调资料接口，
-                # 避免刚登录完成 100ms 内出现浏览器/HTTP 双端 TLS+UA 撕裂触发风控。
+                # 避免刚登录完成 100ms 内出现浏览器/HTTP 双端 TLS+UA 或出口 IP 撕裂触发风控。
                 profile_status = (
                     "ok" if observed_profile.get("sec_uid")
                     else "deferred")
             else:
                 profile_status = await account_profiles_service._enrich_account_profile(
-                    acc_id, state_json)   # best-effort
+                    acc_id, state_json, expected_revision=login_revision)   # best-effort
             # 全平台同号去重收敛:若用户在顶栏新建扫码了已存在的同一平台账号(如补创作者态或重复扫码)，
             # 自动将最新登录态收敛至原稳定账号 ID，避免同一平台账号产生两个并发轮询环境。
             with get_session() as s:
@@ -567,6 +575,25 @@ async def _run_login(task_id: str, creator: bool = False, account_id: int | None
                     exclude_account_id=acc_id,
                     candidate_exit_ip=(acc.exit_ip or "") if acc else "",
                 )
+                rc = getattr(app_runtime.cfg, "risk_control", None)
+                cooldown_active = bool(rc and rc.enabled and getattr(rc, "cooldown_enabled", True))
+                risk_state = s.get(AccountRiskState, acc_id) if (acc_id is not None and cooldown_active) else None
+                if risk_state is not None:
+                    now_utc = datetime.utcnow()
+                    if risk_state.manual_review_required:
+                        mode_tip = ""
+                        eff_pf = (acc.platform if acc else platform) or ""
+                        if eff_pf == "xhs" and str(getattr(app_runtime.cfg.engine, "xhs_read_mode", "") or "").lower() == "api":
+                            mode_tip = "（建议先将小红书读取模式切换为混合/浏览器）"
+                        elif eff_pf == "rednote" and str(getattr(app_runtime.cfg.engine, "rednote_read_mode", "") or "").lower() == "api":
+                            mode_tip = "（建议先将海外小红书读取模式切换为混合/浏览器）"
+                        final_warnings.append(
+                            f"该账号仍处于风控「待人工验证」锁定状态；重新登录不会自动解锁{mode_tip}，请前往「风控中心」解除锁定后再继续任务"
+                        )
+                    elif risk_state.cooldown_until and risk_state.cooldown_until > now_utc:
+                        final_warnings.append(
+                            "该账号仍处于平台风险冷却期；如需提前恢复采集或监控，请前往「风控中心」查看并解除"
+                        )
                 final_warning = "；".join(final_warnings) or proxy_warning
                 app_runtime.login_tasks[task_id] = login_sessions_service._login_task_state(
                     status="confirmed", platform=platform, creator=creator,

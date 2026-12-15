@@ -63,7 +63,8 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
 
     # XHS modes that are actually configurable today.
     {"platform": "xhs", "operation": "public_monitor", "label": "作品/关键词/公开评论读取",
-     "setting": "xhs_read_mode", "api": True, "browser": True,
+     "setting": "xhs_read_mode", "default": "hybrid", "api": True, "browser": True,
+     "hybrid_order": "api_first",
      "auth_protocol": "x-s / x-t / x-s-common + a1",
      "wire_protocol": "JSON", "signer_runtime": "persistent_node"},
     {"platform": "xhs", "operation": "comment_write", "label": "评论/回复发送",
@@ -105,10 +106,19 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
     # than being silently grouped under a global API selector.
     {"platform": "kuaishou", "operation": "account_management", "label": "作品/评论/关注/写入",
      "setting": "", "fixed": "browser", "api": False, "browser": True},
+    {"platform": "kuaishou", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "快手普通账号网页端未开放完整私信收件箱，暂不支持自动同步；请点「打开浏览器收发」或使用快手 App"},
     {"platform": "shipinhao", "operation": "account_management", "label": "作品/评论/发布",
      "setting": "", "fixed": "browser", "api": False, "browser": True,
      "auth_protocol": "X-WECHAT-UIN + device fingerprint + plugin session",
      "wire_protocol": "JSON / form requests"},
+    {"platform": "shipinhao", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "视频号网页端暂不支持私信会话同步，请在桌面微信中收发"},
+    {"platform": "tiktok", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "TikTok 暂未开放网页私信同步，请点「打开浏览器收发」手动操作"},
     {"platform": "shipinhao", "operation": "finder_protocol", "label": "搜索/创作者/全量评论协议采集",
      "setting": "channels_read_mode", "api": True, "browser": True,
      "hybrid_order": "api_first",
@@ -447,6 +457,9 @@ def resolve_transport(cfg: Any, platform: str, operation: str,
     elif configured == "browser" and not spec.get("browser"):
         effective = "unavailable"
         reason = str(spec.get("note") or "该操作不支持浏览器")
+    elif configured == "unavailable":
+        effective = "unavailable"
+        reason = str(spec.get("note") or "")
     elif configured not in {"api", "browser", "manual", "unavailable"}:
         effective = "unavailable"
         reason = "配置值无效"
@@ -618,7 +631,7 @@ def build_transport_matrix(cfg: Any, accounts: Iterable[Any]) -> dict[str, Any]:
             "douyin_open_cli_enabled": douyin_cli_readiness["enabled"],
             "douyin_open_cli_installed": douyin_cli_readiness["installed"],
             "douyin_open_cli_ready": douyin_cli_readiness["ready"],
-            "xhs_read_mode": _setting_value(cfg, "xhs_read_mode", "api"),
+            "xhs_read_mode": _setting_value(cfg, "xhs_read_mode", "hybrid"),
             "rednote_read_mode": _setting_value(cfg, "rednote_read_mode", "hybrid"),
             "rednote_publish_mode": _setting_value(cfg, "rednote_publish_mode", "browser"),
             "xhs_publish_mode": _setting_value(cfg, "xhs_publish_mode", "browser"),
